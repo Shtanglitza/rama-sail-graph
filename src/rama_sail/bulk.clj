@@ -18,7 +18,8 @@
             [rama-sail.core :as core]
             [rama-sail.module.indexer :as idx]
             [rama-sail.sail.serialization :as ser])
-  (:import (org.eclipse.rdf4j.model Statement)
+  (:import (java.util Collections WeakHashMap)
+           (org.eclipse.rdf4j.model Statement)
            (org.eclipse.rdf4j.rio RDFFormat RDFParser Rio)
            (org.eclipse.rdf4j.rio.helpers AbstractRDFHandler BasicParserSettings)))
 
@@ -34,49 +35,123 @@
 
 (defn- pending-commits [pending-qt] (rama/foreign-invoke-query pending-qt))
 
+(def ^:private foreign-token-patience-ms
+  "How long a sync round keeps waiting for its token once another writer's
+   token has replaced it (only writers in other processes do that: in one
+   process the rounds are shared, see await-applied!)."
+  5000)
+
+(def ^:private round-limit-ms
+  "How long a sync round waits for its token while nobody else has written
+   one. Longer than any healthy microbatch, so a slow microbatch is waited
+   for instead of being taken for a lost token."
+  60000)
+
 (defn- sync-round!
   "Appends a marker to the commit log and waits until the indexer has
    processed it. Every :commit record appended before the marker has then been
    read (the commit log is one depot partition, read in order), and every
    microbatch before the one that read the marker has committed on all tasks.
-   Returns false if the marker was not seen (another writer's marker replaced
-   it, or the indexer is far behind); the caller tries again."
+   Returns false if the marker was not seen: a writer in another process
+   replaced it (after foreign-token-patience-ms), or the indexer is far behind
+   (after round-limit-ms). The caller tries again."
   [depot config-pstate]
-  (let [token (inc (long (rand-int Integer/MAX_VALUE)))]
+  (let [read-token #(rama/foreign-select-one (keypath :sync-token) config-pstate {:pkey 0})
+        before (read-token)
+        token (inc (long (rand-int Integer/MAX_VALUE)))
+        appended (System/currentTimeMillis)]
     (rama/foreign-append! depot [:config {:sync-token token}] :append-ack)
-    (loop [tries 0]
-      (cond
-        (= token (rama/foreign-select-one (keypath :sync-token) config-pstate {:pkey 0})) true
-        (> tries 200) false
-        :else (do (Thread/sleep 25) (recur (inc tries)))))))
+    (loop []
+      (let [seen (read-token)
+            waited (- (System/currentTimeMillis) appended)]
+        (cond
+          (= token seen) true
+          (and (not= before seen) (> waited foreign-token-patience-ms)) false
+          (> waited round-limit-ms) false
+          :else (do (Thread/sleep 25) (recur)))))))
+
+;; Waiters on one module share sync rounds. Each round appends one token, so
+;; concurrent waiters in this process never replace each other's token, and N
+;; waiters need about two rounds in total instead of two each.
+;; cluster -> {module-name barrier}; weak keys, so a closed cluster is dropped.
+(def ^:private barriers (Collections/synchronizedMap (WeakHashMap.)))
+
+(defn- barrier [cluster module-name]
+  (locking barriers
+    (let [per-module (or (.get ^java.util.Map barriers cluster)
+                         (let [m (atom {})] (.put ^java.util.Map barriers cluster m) m))]
+      (or (get @per-module module-name)
+          (let [b {:lock (Object.)
+                   ;; :started  rounds started so far (a round's number is its position)
+                   ;; :running? a round is in progress
+                   ;; :streak   idle rounds in a row, ending with the last finished one
+                   ;; :last-good the last round that ended a streak of two or more
+                   :state (atom {:started 0 :running? false :streak 0 :last-good 0})
+                   :depot (rama/foreign-depot cluster module-name "*triple-depot")
+                   :config (rama/foreign-pstate cluster module-name "$$indexer-config")
+                   :commits (rama/foreign-query cluster module-name "pending-commit-count")
+                   :clears (rama/foreign-query cluster module-name "pending-clear-count")}]
+            (swap! per-module assoc module-name b)
+            b)))))
+
+(defn- run-round!
+  "One sync round, then the idle check. Returns :idle, :busy or :unseen."
+  [{:keys [depot config commits clears]}]
+  (cond
+    (not (sync-round! depot config)) :unseen
+    (and (zero? (rama/foreign-invoke-query commits))
+         (zero? (rama/foreign-invoke-query clears))) :idle
+    :else :busy))
+
+(defn- finish-round! [{:keys [lock state]} round outcome]
+  (locking lock
+    (swap! state (fn [{:keys [streak] :as s}]
+                   (let [streak (if (= :idle outcome) (inc streak) 0)]
+                     (cond-> (assoc s :running? false :streak streak)
+                       (>= streak 2) (assoc :last-good round)))))
+    (.notifyAll ^Object lock)))
 
 (defn await-applied!
   "Block until the indexer has applied every :commit record appended so far,
    and every graph clear. Unlike the pending-commit-count query alone, this
    also covers a record that was appended but that the indexer has not read
    yet. On a store with other writers it waits for their commits too. Throws
-   after `timeout-ms` (default 1 hour)."
+   after `timeout-ms` (default 1 hour).
+
+   Done after two idle sync rounds in a row that both started after the call:
+   the first says the last slice was handed out, the second that the
+   microbatch which applied it has committed on every task. Concurrent callers
+   in this process share the rounds (one runs at a time, run by one of the
+   callers), so they cost about as much as one caller."
   ([cluster module-name] (await-applied! cluster module-name 3600000))
   ([cluster module-name timeout-ms]
-   (let [depot (rama/foreign-depot cluster module-name "*triple-depot")
-         config (rama/foreign-pstate cluster module-name "$$indexer-config")
-         commits (rama/foreign-query cluster module-name "pending-commit-count")
-         clears (rama/foreign-query cluster module-name "pending-clear-count")
+   (let [{:keys [lock state] :as b} (barrier cluster module-name)
          deadline (+ (System/currentTimeMillis) timeout-ms)
-         idle? #(and (zero? (rama/foreign-invoke-query commits))
-                     (zero? (rama/foreign-invoke-query clears)))]
-     ;; Done when the queue is empty in two consecutive rounds: the first says
-     ;; the last slice was handed out, the second that the microbatch which
-     ;; applied it has committed on every task.
-     (loop [idle-rounds 0]
-       (when (> (System/currentTimeMillis) deadline)
-         (throw (ex-info "Timed out waiting for the indexer to apply queued commits"
-                         {:timeout-ms timeout-ms})))
-       (let [seen? (sync-round! depot config)
-             idle-rounds (if (and seen? (idle?)) (inc idle-rounds) 0)]
-         (when (< idle-rounds 2)
-           (when-not seen? (Thread/sleep 100))
-           (recur idle-rounds)))))))
+         ;; a round already running started before this call: it does not count
+         after-round (locking lock (:started @state))]
+     (loop []
+       (let [step (locking lock
+                    (let [{:keys [last-good running? started]} @state
+                          left (- deadline (System/currentTimeMillis))]
+                      (cond
+                        (>= last-good (+ after-round 2)) :done
+                        (neg? left) :timeout
+                        running? (do (.wait ^Object lock (min left 1000)) :again)
+                        :else (let [round (inc started)]
+                                (swap! state assoc :started round :running? true)
+                                round))))]
+         (case step
+           :done nil
+           :timeout (throw (ex-info "Timed out waiting for the indexer to apply queued commits"
+                                    {:timeout-ms timeout-ms}))
+           :again (recur)
+           (let [outcome (try (run-round! b)
+                              (catch Throwable t
+                                (finish-round! b step :failed)
+                                (throw t)))]
+             (finish-round! b step outcome)
+             (when (= :unseen outcome) (Thread/sleep 100))
+             (recur))))))))
 
 (defn loader
   "A bulk loader for `module-name` on `cluster` (a cluster manager or an
