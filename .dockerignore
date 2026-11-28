@@ -1,0 +1,6 @@
+# Send only what the image build uses (an allowlist keeps local files, such as
+# target/, .git and gitignored notes, out of the build context).
+*
+!project.clj
+!src/
+!docker/

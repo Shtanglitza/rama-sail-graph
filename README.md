@@ -151,6 +151,50 @@ curl -X DELETE -H "Authorization: Bearer s3cret" "http://localhost:7200/data?gra
 - A named graph with no triples does not exist: GET and DELETE of it are `404`. The default graph always exists. POST to `/data` with no graph (a new graph with a server-chosen IRI) is not supported.
 - Writes to one graph are serialized within one server, not against other writers (SPARQL UPDATE, another server).
 
+### Docker
+
+The [Dockerfile](Dockerfile) builds the module and the SPARQL server from source. No image is published: Rama's licence does not allow redistributing Rama, so `docker build` downloads the Rama release from Red Planet Labs on your machine and checks its SHA-256. The image runs either way:
+
+**One container, in-process cluster.** Quick to start; the data is lost when the container stops.
+
+```bash
+docker build -t rama-sail-graph:local .
+docker run --rm -p 127.0.0.1:7200:7200 -e SPARQL_AUTH_TOKEN=s3cret rama-sail-graph:local ipc
+```
+
+**Single-node Rama cluster** ([docker-compose.yml](docker-compose.yml)): ZooKeeper, a conductor, one supervisor, a one-shot job that deploys the module, and the SPARQL server in `--mode cluster`. The data persists in Docker volumes. One supervisor stays within Rama's free licence (up to two nodes).
+
+```bash
+SPARQL_AUTH_TOKEN=s3cret docker compose up -d --build   # first start: builds, deploys the module
+curl http://localhost:7200/health                       # once `docker compose ps` shows sparql healthy
+docker compose down                                     # stop; `down -v` also deletes the data
+```
+
+To run new code (after a `git pull`) and keep the data, rebuild, update the module, then restart the SPARQL server on the new image. The server compiles query plans for the module, so the two should run the same code:
+
+```bash
+docker compose build && docker compose run --rm deploy update && docker compose up -d
+```
+
+The Rama Cluster UI is at http://localhost:8888. Ports are published on `127.0.0.1` only. Give Docker at least 6 GB of memory: the worker gets 2 GB by default.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `SPARQL_AUTH_TOKEN` | none | Bearer token for writes (`--auth-token`). Setting it also enables writes. |
+| `SPARQL_ALLOW_UPDATES` | `true` with a token, else `false` | `true` without a token opens writes to anyone who can reach the port, web pages included (see the note above). |
+| `SPARQL_CORS_ORIGIN` | `*` | `--cors-origin` |
+| `SPARQL_JAVA_OPTS` | `-Xss6m -Xmx3g` (`ipc`), `-Xss6m -Xmx1g` (cluster) | SPARQL server JVM options |
+| `RAMA_WORKER_JAVA_OPTS` | `-Xmx2g` | Rama worker JVM options, applied when the module is first deployed |
+| `RAMA_TASKS`, `RAMA_THREADS` | `4`, `2` | Module parallelism, applied when the module is first deployed |
+
+Other clients of the cluster must run on the compose network: the Rama client connects to the supervisor by its container host name.
+
+**Logs.** `docker compose logs -f` shows every service. The conductor's and supervisor's lines carry the Rama log file they come from: `[worker-3001.log]` is the worker that runs the module (topology and query errors), `[supervisor.log]` and `[conductor.log]` the daemons. The files themselves are kept in the `conductor-logs` and `supervisor-logs` volumes (`/opt/rama/logs`). The SPARQL server logs warnings and errors; request counts and latencies are at `/metrics`.
+
+**Data.** The PStates (RocksDB) live on the supervisor, in the `supervisor-data` volume under `/var/lib/rama/objects/`; the conductor's volume holds the module jars. An empty module takes about 1.4 GB there, mostly space RocksDB reserves ahead for each PState and task.
+
+**Stopping.** Rama's daemons ignore SIGTERM, so `docker compose stop` ends them with SIGKILL after Docker's grace period (exit code 137). That is expected: Rama syncs each microbatch to disk before it counts as done.
+
 ## Usage
 
 ### Rama Module (Direct)

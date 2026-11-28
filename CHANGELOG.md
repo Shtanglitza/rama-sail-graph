@@ -19,6 +19,13 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an optional `--auth-token` (Bearer) gate, and a configurable `--cors-origin`.
 
 ### Added
+- **Docker quickstart**: a `Dockerfile` that builds the module and the SPARQL server from
+  source, and a `docker-compose.yml` for a single-node Rama cluster (ZooKeeper, conductor, one
+  supervisor, module deploy, SPARQL endpoint). The same image also runs the endpoint on an
+  in-process cluster in one container. Rama is downloaded from Red Planet Labs at build time and
+  checked against its SHA-256; no image is published, since Rama's licence does not allow
+  redistributing it. Writes are off unless `SPARQL_AUTH_TOKEN` (or `SPARQL_ALLOW_UPDATES=true`)
+  is set.
 - **SPARQL 1.1 Graph Store HTTP Protocol** at `/data` (and `/rdf-graphs/service`): GET, HEAD, PUT,
   POST and DELETE of a graph named by `?graph=<IRI>` or `?default`. Uploads (Turtle, N-Triples,
   RDF/XML) stream through `rama-sail.bulk`; PUT parses the body before clearing the graph, so a
