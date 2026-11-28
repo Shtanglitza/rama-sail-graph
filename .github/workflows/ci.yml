@@ -60,7 +60,12 @@ jobs:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ hashFiles('project.clj') }}
           restore-keys: ${{ runner.os }}-maven-
+      # The in-process cluster keeps its PStates under java.io.tmpdir and syncs
+      # every PState of every task to disk each microbatch; on tmpfs that sync is
+      # free (see test/CLAUDE.md). Test data only: nothing here must survive the job.
       - run: lein test :integration-${{ matrix.half }}
+        env:
+          JVM_OPTS: -Djava.io.tmpdir=/dev/shm
 
   # W3C conformance harnesses guard the skip lists both ways (unexpected
   # failures AND unexpected passes fail the job). Push-to-main only.
