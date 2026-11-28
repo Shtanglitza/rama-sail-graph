@@ -212,6 +212,13 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     IRIs and custom datatypes are a type error), as in SPARQL, RDF4J and Jena.
 
 ### Fixed
+- **Concurrent `bulk/await-applied!` callers no longer slow each other down.** Each wait appended a
+  sync token to the one `:sync-token` setting, so concurrent waiters overwrote each other's token and
+  each sat out a 5 s round before trying again: 16 concurrent 10-triple Graph Store POSTs took 82-100 s
+  on the in-process cluster. Waiters in one process now share the sync rounds (16 concurrent POSTs:
+  8.6 s, against 6.2 s for one). A round also waits up to 60 s for a slow microbatch instead of
+  giving up after 5 s; it still gives up after 5 s once a writer in another process has replaced its
+  token.
 - **`deps.edn` matches `project.clj` again.** It still pinned RDF4J 5.2.2 and Ring 1.10.0, lacked
   `rdf4j-rio-nquads`, the `jetty-server` exclusion and the `commons-io` pin, so a `deps.edn`
   (git dependency) consumer could not load the library (`Literal$BaseDirection` is RDF4J 6).

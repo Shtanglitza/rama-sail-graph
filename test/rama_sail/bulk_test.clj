@@ -70,6 +70,30 @@
           (is (some? bnode))
           (is (some #(= bnode (first %)) quads)))))))
 
+(deftest test-concurrent-loads-share-sync-rounds
+  (testing "Concurrent callers of await-applied! each see their own data, and share the sync rounds"
+    (let [n 6
+          graphs (vec (for [i (range n)] (str "<http://ex/bulk-conc-g" i "-" (System/nanoTime) ">")))
+          quads-of (fn [g] (vec (for [j (range 50)] [(str "<http://ex/bulk-conc-s" j ">") "<http://ex/bulk-p>" (lit "v") g])))
+          rounds (atom {true 0 false 0})
+          sync-round! @#'bulk/sync-round!
+          start (java.util.concurrent.CountDownLatch. 1)]
+      (with-redefs [bulk/sync-round! (fn [depot config]
+                                       (let [seen? (sync-round! depot config)]
+                                         (swap! rounds update seen? inc)
+                                         seen?))]
+        (let [results (doall (for [g graphs]
+                               (future
+                                 (.await start)
+                                 (bulk/load-quads! *ipc* module-name (quads-of g))
+                                 ;; read right after the caller's own wait returned
+                                 (= (set (quads-of g)) (graph-quads g)))))]
+          (.countDown start)
+          (is (every? true? (map deref results)) "each caller sees its own quads when its load returns")))
+      (is (zero? (get @rounds false)) "no round lost its token to another caller in this process")
+      ;; Unshared, each caller would need at least two rounds of its own
+      (is (< (get @rounds true) (* 2 n)) (str "rounds run: " (get @rounds true))))))
+
 (deftest test-loader-needs-a-module-with-commit-records
   (let [foreign-query rama/foreign-query]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not accept :commit records"
