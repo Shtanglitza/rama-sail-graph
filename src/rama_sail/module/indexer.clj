@@ -303,12 +303,16 @@
 (defn indexable-record?
   "valid-depot-record?, logging what is dropped. A [:clear-continue ...]
    or [:commit-continue ...] record is the indexer's own wake-up for pending
-   work and is skipped silently."
+   work and is skipped silently.
+
+   A dropped record is lost data, so it is logged as an error: Rama's
+   log4j2.properties shows only errors from loggers outside Rama's own
+   (rootLogger.level=error), so a warning never reaches a worker's log."
   [record]
   (cond
     (valid-depot-record? record) true
     (and (sequential? record) (#{:clear-continue :commit-continue} (first record))) false
-    :else (do (log/warn "Indexer dropped a malformed *triple-depot record:" (pr-str record))
+    :else (do (log/error "Indexer dropped a malformed *triple-depot record:" (pr-str record))
               false)))
 
 ;; --- Commit queue ---
