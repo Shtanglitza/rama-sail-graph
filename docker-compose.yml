@@ -1,0 +1,94 @@
+# A single-node Rama cluster with the rama-sail module and its SPARQL endpoint.
+#
+#   docker compose up -d --build          # build from source, start, deploy the module
+#   curl http://localhost:7200/health
+#   docker compose down                   # stop (data stays in the volumes)
+#   docker compose down -v                # stop and delete all data
+#
+# New code (after a git pull), keeping the data: rebuild, update the module,
+# then restart the SPARQL server on the new image:
+#   docker compose build && docker compose run --rm deploy update && docker compose up -d
+#
+# One supervisor, so it stays within Rama's free licence (clusters of up to two
+# nodes). The image is built locally: Rama's licence does not allow publishing
+# an image that contains Rama. Ports are published on 127.0.0.1 only.
+
+# All Rama services run one locally built image. Only the conductor builds it,
+# so a build runs once; the others must not try to pull it from a registry.
+x-rama: &rama
+  image: rama-sail-graph:local
+  pull_policy: never
+  restart: unless-stopped
+
+services:
+  zookeeper:
+    image: zookeeper:3.9.6   # Rama 1.10.0 ships the ZooKeeper 3.9.6 client
+    restart: unless-stopped
+    environment:
+      ZOO_ADMINSERVER_ENABLED: "false"
+    volumes:
+      - zookeeper-data:/data
+      - zookeeper-datalog:/datalog
+
+  conductor:
+    <<: *rama
+    build: .
+    command: conductor
+    hostname: conductor
+    depends_on: [zookeeper]
+    ports:
+      - "127.0.0.1:8888:8888"   # Rama Cluster UI
+    volumes:
+      - conductor-data:/var/lib/rama
+      - conductor-logs:/opt/rama/logs   # daemon and worker log files
+
+  supervisor:
+    <<: *rama
+    command: supervisor
+    hostname: supervisor          # the name the supervisor registers; workers are reached by it
+    depends_on: [conductor]
+    environment:
+      RAMA_SUPERVISOR_HOST: supervisor
+    volumes:
+      - supervisor-data:/var/lib/rama
+      - supervisor-logs:/opt/rama/logs   # daemon and worker log files
+
+  # One-shot: launches the module unless it is already running, then exits.
+  deploy:
+    <<: *rama
+    command: deploy
+    restart: "no"
+    depends_on: [conductor, supervisor]
+    environment:
+      RAMA_WORKER_JAVA_OPTS: ${RAMA_WORKER_JAVA_OPTS:--Xmx2g}
+      RAMA_TASKS: ${RAMA_TASKS:-4}
+      RAMA_THREADS: ${RAMA_THREADS:-2}
+
+  sparql:
+    <<: *rama
+    command: sparql
+    depends_on:
+      deploy:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:7200:7200"
+    environment:
+      SPARQL_ALLOW_UPDATES: ${SPARQL_ALLOW_UPDATES:-}   # default: on when a token is set
+      SPARQL_AUTH_TOKEN: ${SPARQL_AUTH_TOKEN:-}
+      SPARQL_CORS_ORIGIN: ${SPARQL_CORS_ORIGIN:-*}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:7200/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+# ZooKeeper's and the Rama nodes' data volumes belong together: delete all or
+# none. The log volumes can be deleted on their own.
+volumes:
+  zookeeper-data:
+  zookeeper-datalog:
+  conductor-data:
+  supervisor-data:
+  conductor-logs:
+  supervisor-logs:
