@@ -846,10 +846,12 @@
   (arbitrary-length-path-query-topology topologies)
   (zero-length-path-query-topology topologies))
 
-(defn warn-unhandled-op
-  "Log a warning for unhandled plan operator types in execute-plan."
+(defn log-unhandled-op
+  "Log an unhandled plan operator type in execute-plan. The query then returns
+   empty results, i.e. a wrong answer, so this is an error: Rama's
+   log4j2.properties shows only errors from loggers outside Rama's own."
   [op plan]
-  (log/warn "execute-plan: unhandled :op" op "- returning empty results. Plan:" (pr-str plan)))
+  (log/error "execute-plan: unhandled :op" op "- returning empty results. Plan:" (pr-str plan)))
 
 (defn execute-plan-query-topology
   "Registers the recursive query plan executor topology.
@@ -971,6 +973,6 @@
                               (invoke-query "zero-length-path" *subject *object :> *results)
 
                               (default>)
-                              (rama-sail.module.queries/warn-unhandled-op *op *plan)
+                              (rama-sail.module.queries/log-unhandled-op *op *plan)
                               (identity #{} :> *results))
                     (|origin)))

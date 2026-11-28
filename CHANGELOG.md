@@ -212,6 +212,12 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     IRIs and custom datatypes are a type error), as in SPARQL, RDF4J and Jena.
 
 ### Fixed
+- **Dropped depot records and unhandled plan operators now reach the worker log.** The module logged
+  them as warnings, but Rama's `log4j2.properties` shows only errors from loggers outside Rama's own
+  (`rootLogger.level=error`), so on a cluster they were never logged: a malformed record (for
+  example from a direct depot or REST append) was dropped without a trace. Both are logged as errors
+  now; a dropped record is lost data and an unhandled operator returns empty results.
+  `rama-sail.module.queries/warn-unhandled-op` is renamed `log-unhandled-op`.
 - **Concurrent `bulk/await-applied!` callers no longer slow each other down.** Each wait appended a
   sync token to the one `:sync-token` setting, so concurrent waiters overwrote each other's token and
   each sat out a 5 s round before trying again: 16 concurrent 10-triple Graph Store POSTs took 82-100 s
