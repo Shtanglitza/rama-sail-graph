@@ -19,6 +19,7 @@ rama-sail-graph integrates the [Rama](https://redplanetlabs.com/rama) distribute
 - **Statistics**: Per-predicate and global cardinality tracking for adaptive query planning
 - **Physical Deletes**: Idempotent add/delete with physical index removal
 - **SPARQL HTTP Endpoint**: W3C SPARQL Protocol compatible, works with tools like gdotv
+- **Graph Store Protocol**: SPARQL 1.1 Graph Store HTTP Protocol at `/data` — GET, PUT, POST and DELETE a whole graph; uploads stream through the bulk loader
 - **Observability**: Prometheus metrics (`/metrics`), health checks (`/health`), query latency histograms, connection tracking
 - **Namespace Management**: Full prefix/IRI namespace support
 
@@ -121,11 +122,34 @@ Server flags:
 
 | Flag | Default | Purpose |
 |------|---------|---------|
-| `--allow-updates` | off | Enable SPARQL UPDATE; otherwise UPDATE returns `403`. |
-| `--auth-token <t>` | none | When set, UPDATE requires `Authorization: Bearer <t>` (else `401`). |
+| `--allow-updates` | off | Enable SPARQL UPDATE and Graph Store writes; otherwise they return `403`. |
+| `--auth-token <t>` | none | When set, UPDATE and Graph Store writes require `Authorization: Bearer <t>` (else `401`). |
 | `--cors-origin <o>` | `*` | Value for `Access-Control-Allow-Origin`; set a specific origin when updates are enabled. |
 
 > **Note:** The endpoint is **read-only by default** — a form-encoded POST is a CORS "simple request", so leaving UPDATE open would let any web page issue `DELETE WHERE { ?s ?p ?o }`. Enable writes explicitly with `--allow-updates`, and gate them with `--auth-token` and a non-wildcard `--cors-origin`. The endpoint still provides no rate limiting or transport security (TLS); front it with a reverse proxy for internet-facing deployments.
+
+#### Graph Store Protocol
+
+`/data` (also at `/rdf-graphs/service`, where RDF4J clients look) implements the [SPARQL 1.1 Graph Store HTTP Protocol](https://www.w3.org/TR/sparql11-http-rdf-update/) with indirect identification: `?graph=<IRI>` names a graph, `?default` the default graph.
+
+```bash
+# Replace a graph with a file (201 if the graph is new, else 204)
+curl -X PUT "http://localhost:7200/data?graph=http%3A%2F%2Fex%2Fg" \
+  -H "Authorization: Bearer s3cret" -H "Content-Type: application/n-triples" --data-binary @data.nt
+
+# Add to a graph, read it back, drop it
+curl -X POST "http://localhost:7200/data?default" \
+  -H "Authorization: Bearer s3cret" -H "Content-Type: text/turtle" --data-binary @more.ttl
+curl -H "Accept: text/turtle" "http://localhost:7200/data?graph=http%3A%2F%2Fex%2Fg"
+curl -X DELETE -H "Authorization: Bearer s3cret" "http://localhost:7200/data?graph=http%3A%2F%2Fex%2Fg"
+```
+
+- Writes are gated like SPARQL UPDATE (`--allow-updates`, `--auth-token`) and return once the indexer has applied them, so a query sent after the response sees the change.
+- A body is Turtle, N-Triples or RDF/XML; anything else, `text/plain` included, is `415`. Quad formats (TriG, N-Quads) are rejected because the request already names the graph. Relative IRIs resolve against the graph IRI; for `?default`, against the request URL, so they depend on the host name the client used.
+- POST streams the body into the [bulk loader](#bulk-loading). If the body stops parsing partway, the response is `400` and the 5,000-triple chunks appended before the error stay; the message says how many triples that was.
+- PUT spools the body to a temp file and parses it before touching the graph, so a malformed body changes nothing. The graph is then cleared and loaded: readers see the old graph, then an empty one filling up. PUT is not atomic.
+- A named graph with no triples does not exist: GET and DELETE of it are `404`. The default graph always exists. POST to `/data` with no graph (a new graph with a server-chosen IRI) is not supported.
+- Writes to one graph are serialized within one server, not against other writers (SPARQL UPDATE, another server).
 
 ## Usage
 
@@ -650,6 +674,7 @@ The following optimizations are applied automatically during query planning:
 - **`ORDER BY ... LIMIT` and `DISTINCT ... LIMIT`**: Over a large intermediate result these compute every row before the limit applies; there is no distributed top-N yet
 - **Query timeout**: Cancellation is best-effort; Rama cluster queries may continue after client timeout
 - **SPARQL endpoint**: Read-only by default; SPARQL UPDATE must be enabled explicitly and can require a Bearer token. There is no TLS, rate limiting or request size limit, and results are buffered in memory, so put it behind a reverse proxy outside development
+- **Graph Store GET** reads the whole graph in one query, within the query timeout (60 s by default), and buffers it in memory: it suits graphs of modest size, not exporting a large store. A write waits for the indexer, about two microbatches, before it responds
 
 ## License
 

@@ -19,6 +19,12 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an optional `--auth-token` (Bearer) gate, and a configurable `--cors-origin`.
 
 ### Added
+- **SPARQL 1.1 Graph Store HTTP Protocol** at `/data` (and `/rdf-graphs/service`): GET, HEAD, PUT,
+  POST and DELETE of a graph named by `?graph=<IRI>` or `?default`. Uploads (Turtle, N-Triples,
+  RDF/XML) stream through `rama-sail.bulk`; PUT parses the body before clearing the graph, so a
+  malformed body changes nothing. Writes are gated like SPARQL UPDATE and return once the indexer has
+  applied them. `build-app` takes new `:cluster` and `:module-name` options for the writes (without
+  them, writes are `501`); the CLI passes them. CORS now allows `HEAD`, `PUT` and `DELETE`.
 - **W3C RDF 1.2 and SPARQL 1.2 test suites** (`lein test :w3c`), vendored from w3c/rdf-tests
   (`test/resources/w3c/SOURCE.md`): every SPARQL 1.2 suite (triple terms, codepoint escapes,
   expressions, grouping, language direction, version, syntax) and the Turtle, TriG, N-Triples,
