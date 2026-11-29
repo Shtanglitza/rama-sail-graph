@@ -634,7 +634,7 @@
    Patterns like: ?x rdf:type <SomeType> (subject variable, type constant)
    become: {:op :type-lookup :type-iri \"<SomeType>\" :subject-var \"?x\"}
 
-   This leverages the pre-computed $$type-subjects index for faster type lookups.
+   This leverages the pre-computed type view ($$type-subject-count) for faster type lookups.
    Only applies when:
    - Predicate is exactly rdf:type
    - Object (the type) is a constant (not a variable)
@@ -652,7 +652,7 @@
                (is-variable? s)
                (not (is-variable? o))
                ;; Only optimize if context is unbound (nil).
-               ;; $$type-subjects doesn't track context, so any context constraint
+               ;; the type view doesn't track context, so any context constraint
                ;; (including variable context for GRAPH ?g) requires standard BGP.
                (nil? (:c pattern)))
         ;; Transform to type-lookup using materialized view

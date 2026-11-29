@@ -28,6 +28,11 @@
   [becoming-visible subj-existed]
   (boolean (and becoming-visible (not subj-existed))))
 
+(def predicate-stats-fields
+  "The $$predicate-stats fields a reader may select (with `submap`): the rest of
+   a row is the subindexed occurrence counters, which cannot be read whole."
+  [:count :distinct-subjects :distinct-objects])
+
 (defn nil-or-zero?
   "True for nil or 0 — a predicate-stats :count in this state means the
    predicate is (re)appearing."
@@ -202,33 +207,33 @@
   (declare-pstate mb $$posc {String (map-schema String (map-schema String (set-schema String {:subindex? true}) {:subindex? true}) {:subindex? true})})
   (declare-pstate mb $$ospc {String (map-schema String (map-schema String (set-schema String {:subindex? true}) {:subindex? true}) {:subindex? true})})
   (declare-pstate mb $$cspo {String (map-schema String (map-schema String (set-schema String {:subindex? true}) {:subindex? true}) {:subindex? true})})
-  ;; Per-predicate statistics for selectivity estimation
+  ;; Per-predicate statistics for selectivity estimation, and the occurrence
+  ;; counters behind the distinct counts: subject/object -> number of quads
+  ;; with this predicate. A row is never read whole (it holds subindexed maps):
+  ;; read predicate-stats-fields with `submap`.
   (declare-pstate mb $$predicate-stats {String (fixed-keys-schema
                                                 {:count Long
                                                  :distinct-subjects Long
-                                                 :distinct-objects Long})})
+                                                 :distinct-objects Long
+                                                 :subjects (map-schema String Long {:subindex? true})
+                                                 :objects (map-schema String Long {:subindex? true})})})
   ;; Global statistics for overall cardinality estimation (single partition on task 0)
   (declare-pstate mb $$global-stats (fixed-keys-schema
                                      {:total-triples Long
                                       :total-predicates Long
                                       :total-subjects Long})
                   {:global? true})
-  ;; Accurate distinct tracking: pred -> subject/object -> count
-  (declare-pstate mb $$pred-subj-count {String (map-schema String Long {:subindex? true})})
-  (declare-pstate mb $$pred-obj-count {String (map-schema String Long {:subindex? true})})
-  ;; Materialized views for type-based queries
-  (declare-pstate mb $$type-subjects {String (set-schema String {:subindex? true})})
-  (declare-pstate mb $$subject-types {String (set-schema String {:subindex? true})})
-  ;; Context-aware cardinality tracking for type views
+  ;; Type views: type -> subject -> number of rdf:type quads (across graphs),
+  ;; and the reverse. The keys are the subjects of a type / the types of a subject.
   (declare-pstate mb $$type-subject-count {String (map-schema String Long {:subindex? true})})
   (declare-pstate mb $$subject-type-count {String (map-schema String Long {:subindex? true})})
   ;; Commits waiting to be applied, in arrival order: seq -> {:ops [quad-op ...], :pos next op}.
   ;; All on the task of the commit-log depot partition; empty when idle.
   (declare-pstate mb $$commit-queue {Long (fixed-keys-schema {:ops Object :pos Long})})
-  ;; Last stamp given to a queued commit's ops (see stamp-commit-ops). Used on
-  ;; the commit-log task only; never goes back.
-  (declare-pstate mb $$commit-clock Long {:initial-value 0})
-  ;; Runtime settings from [:config ...] records, the same on every task: option -> value
+  ;; Runtime settings from [:config ...] records, the same on every task: option -> value.
+  ;; Also :commit-clock, the last stamp given to a queued commit's ops (see
+  ;; stamp-commit-ops): on the commit-log task only, never goes back, and not
+  ;; a config-options key, so no record can set it.
   (declare-pstate mb $$indexer-config {clojure.lang.Keyword Long})
   ;; Graph clears in progress: c -> {:tx clear tx-time, :cursor last subject cleared}.
   ;; Lives on the graph's task (where $$cspo holds the graph); empty when idle.
@@ -449,15 +454,11 @@
     $$global-stats (this-module-pobject-task-global "$$global-stats")
     $$ospc (this-module-pobject-task-global "$$ospc")
     $$posc (this-module-pobject-task-global "$$posc")
-    $$pred-obj-count (this-module-pobject-task-global "$$pred-obj-count")
-    $$pred-subj-count (this-module-pobject-task-global "$$pred-subj-count")
     $$predicate-stats (this-module-pobject-task-global "$$predicate-stats")
     $$quad-tx-time (this-module-pobject-task-global "$$quad-tx-time")
     $$spoc (this-module-pobject-task-global "$$spoc")
     $$subject-type-count (this-module-pobject-task-global "$$subject-type-count")
-    $$subject-types (this-module-pobject-task-global "$$subject-types")
-    $$type-subject-count (this-module-pobject-task-global "$$type-subject-count")
-    $$type-subjects (this-module-pobject-task-global "$$type-subjects")]
+    $$type-subject-count (this-module-pobject-task-global "$$type-subject-count")]
     (|hash *s)
     (local-select> [(keypath *s *p *o *c)] $$quad-tx-time :> *quad-creation-time)
     ;; Delete only a quad that exists and was created at or before *max-tx
@@ -508,28 +509,28 @@
           ;; removed (with its emptied parent map), so "absent" is the only
           ;; zero state and the add path's first-occurrence check sees it.
           ;; Decrement distinct subjects only when last triple for (pred, subject) removed
-          (local-select> [(keypath *p *s)] $$pred-subj-count :> *cur-subj-count)
+          (local-select> [(keypath *p :subjects *s)] $$predicate-stats :> *cur-subj-count)
           (dec-floor-zero *cur-subj-count :> *next-subj-count)
           (<<if (= *cur-subj-count 1)
                 (local-transform> [(keypath *p :distinct-subjects) (nil->val 0) (term dec-floor-zero)] $$predicate-stats)
                 (else>))
           (<<if (zero? *next-subj-count)
-                (local-transform> [(keypath *p *s) NONE>] $$pred-subj-count)
-                (local-transform> [(keypath *p) (if-path (pred empty?) NONE>)] $$pred-subj-count)
+                (local-transform> [(keypath *p :subjects *s) NONE>] $$predicate-stats)
+                (local-transform> [(keypath *p :subjects) (if-path (pred empty?) NONE>)] $$predicate-stats)
                 (else>)
-                (local-transform> [(keypath *p *s) (termval *next-subj-count)] $$pred-subj-count))
+                (local-transform> [(keypath *p :subjects *s) (termval *next-subj-count)] $$predicate-stats))
 
           ;; Decrement distinct objects only when last triple for (pred, object) removed
-          (local-select> [(keypath *p *o)] $$pred-obj-count :> *cur-obj-count)
+          (local-select> [(keypath *p :objects *o)] $$predicate-stats :> *cur-obj-count)
           (dec-floor-zero *cur-obj-count :> *next-obj-count)
           (<<if (= *cur-obj-count 1)
                 (local-transform> [(keypath *p :distinct-objects) (nil->val 0) (term dec-floor-zero)] $$predicate-stats)
                 (else>))
           (<<if (zero? *next-obj-count)
-                (local-transform> [(keypath *p *o) NONE>] $$pred-obj-count)
-                (local-transform> [(keypath *p) (if-path (pred empty?) NONE>)] $$pred-obj-count)
+                (local-transform> [(keypath *p :objects *o) NONE>] $$predicate-stats)
+                (local-transform> [(keypath *p :objects) (if-path (pred empty?) NONE>)] $$predicate-stats)
                 (else>)
-                (local-transform> [(keypath *p *o) (termval *next-obj-count)] $$pred-obj-count))
+                (local-transform> [(keypath *p :objects *o) (termval *next-obj-count)] $$predicate-stats))
 
           (|global)
           (local-transform> [(keypath :total-triples) (nil->val 0) (term dec-floor-zero)] $$global-stats)
@@ -539,15 +540,11 @@
                 (local-transform> [(keypath :total-predicates) (nil->val 0) (term dec-floor-zero)] $$global-stats))
           ;; Update type views if this is an rdf:type triple (context-aware cardinality)
           (<<if (= *p RDF-TYPE-PREDICATE)
-                ;; Decrement type->subject occurrence count
+                ;; Decrement type->subject occurrence count; the last
+                ;; occurrence removes s from the type's keys
                 (|hash *o)
                 (local-select> [(keypath *o *s)] $$type-subject-count :> *cur-ts-count)
                 (dec-floor-zero *cur-ts-count :> *next-ts-count)
-                ;; Only remove from type view if this was the LAST occurrence
-                (<<if (= *cur-ts-count 1)
-                      (local-transform> [(keypath *o) (set-elem *s) NONE>] $$type-subjects)
-                      (local-transform> [(keypath *o) (if-path (pred empty?) NONE>)] $$type-subjects)
-                      (else>))
                 (<<if (zero? *next-ts-count)
                       (local-transform> [(keypath *o *s) NONE>] $$type-subject-count)
                       (local-transform> [(keypath *o) (if-path (pred empty?) NONE>)] $$type-subject-count)
@@ -557,11 +554,6 @@
                 (|hash *s)
                 (local-select> [(keypath *s *o)] $$subject-type-count :> *cur-st-count)
                 (dec-floor-zero *cur-st-count :> *next-st-count)
-                ;; Only remove from subject-types view if this was the LAST occurrence
-                (<<if (= *cur-st-count 1)
-                      (local-transform> [(keypath *s) (set-elem *o) NONE>] $$subject-types)
-                      (local-transform> [(keypath *s) (if-path (pred empty?) NONE>)] $$subject-types)
-                      (else>))
                 (<<if (zero? *next-st-count)
                       (local-transform> [(keypath *s *o) NONE>] $$subject-type-count)
                       (local-transform> [(keypath *s) (if-path (pred empty?) NONE>)] $$subject-type-count)
@@ -580,15 +572,11 @@
     $$ospc (this-module-pobject-task-global "$$ospc")
     $$pending-clears (this-module-pobject-task-global "$$pending-clears")
     $$posc (this-module-pobject-task-global "$$posc")
-    $$pred-obj-count (this-module-pobject-task-global "$$pred-obj-count")
-    $$pred-subj-count (this-module-pobject-task-global "$$pred-subj-count")
     $$predicate-stats (this-module-pobject-task-global "$$predicate-stats")
     $$quad-tx-time (this-module-pobject-task-global "$$quad-tx-time")
     $$spoc (this-module-pobject-task-global "$$spoc")
     $$subject-type-count (this-module-pobject-task-global "$$subject-type-count")
-    $$subject-types (this-module-pobject-task-global "$$subject-types")
-    $$type-subject-count (this-module-pobject-task-global "$$type-subject-count")
-    $$type-subjects (this-module-pobject-task-global "$$type-subjects")]
+    $$type-subject-count (this-module-pobject-task-global "$$type-subject-count")]
     (<<cond
      (case> (= *op :add))
      ;; Check if this quad already exists (for idempotent stats tracking)
@@ -640,16 +628,16 @@
            (local-transform> [(keypath *p :count) (termval *next-pred-count)] $$predicate-stats)
 
            ;; Track distinct subjects: increment only when first triple for (pred, subject)
-           (local-select> [(keypath *p *s)] $$pred-subj-count :> *prev-subj-count)
+           (local-select> [(keypath *p :subjects *s)] $$predicate-stats :> *prev-subj-count)
            (inc-or-init *prev-subj-count :> *next-subj-count)
-           (local-transform> [(keypath *p *s) (termval *next-subj-count)] $$pred-subj-count)
+           (local-transform> [(keypath *p :subjects *s) (termval *next-subj-count)] $$predicate-stats)
            (<<if (nil-or-zero? *prev-subj-count)
                  (local-transform> [(keypath *p :distinct-subjects) (nil->val 0) (term inc)] $$predicate-stats))
 
            ;; Track distinct objects: increment only when first triple for (pred, object)
-           (local-select> [(keypath *p *o)] $$pred-obj-count :> *prev-obj-count)
+           (local-select> [(keypath *p :objects *o)] $$predicate-stats :> *prev-obj-count)
            (inc-or-init *prev-obj-count :> *next-obj-count)
-           (local-transform> [(keypath *p *o) (termval *next-obj-count)] $$pred-obj-count)
+           (local-transform> [(keypath *p :objects *o) (termval *next-obj-count)] $$predicate-stats)
            (<<if (nil-or-zero? *prev-obj-count)
                  (local-transform> [(keypath *p :distinct-objects) (nil->val 0) (term inc)] $$predicate-stats))
 
@@ -665,22 +653,12 @@
            ;; If this is an rdf:type triple, update type views with context-aware cardinality.
            (<<if (= *p RDF-TYPE-PREDICATE)
                  ;; *o is the type, *s is the subject
-                 ;; Track type->subject occurrence count
+                 ;; Track type->subject occurrence count (s becomes a key of the type)
                  (|hash *o)
-                 (local-select> [(keypath *o *s)] $$type-subject-count :> *prev-ts-count)
-                 (inc-or-init *prev-ts-count :> *next-ts-count)
-                 (local-transform> [(keypath *o *s) (termval *next-ts-count)] $$type-subject-count)
-                 ;; Only add to type view if this is the FIRST occurrence
-                 (<<if (nil-or-zero? *prev-ts-count)
-                       (local-transform> [(keypath *o) NIL->SET NONE-ELEM (termval *s)] $$type-subjects))
+                 (local-transform> [(keypath *o *s) (nil->val 0) (term inc)] $$type-subject-count)
                  ;; Track subject->type occurrence count (symmetric)
                  (|hash *s)
-                 (local-select> [(keypath *s *o)] $$subject-type-count :> *prev-st-count)
-                 (inc-or-init *prev-st-count :> *next-st-count)
-                 (local-transform> [(keypath *s *o) (termval *next-st-count)] $$subject-type-count)
-                 ;; Only add to subject-types view if this is the FIRST occurrence
-                 (<<if (nil-or-zero? *prev-st-count)
-                       (local-transform> [(keypath *s) NIL->SET NONE-ELEM (termval *o)] $$subject-types))))
+                 (local-transform> [(keypath *s *o) (nil->val 0) (term inc)] $$subject-type-count)))
 
      (case> (= *op :del))
      (delete-quad *s *p *o *c Long/MAX_VALUE)
@@ -735,9 +713,9 @@
                     ;; clock is read and written on this task with no partitioner
                     ;; in between, so two commits in one microbatch get
                     ;; increasing stamps.
-                    (local-select> STAY $$commit-clock :> *clock)
+                    (local-select> [(keypath :commit-clock)] $$indexer-config :> *clock)
                     (stamp-commit (second *msg) *clock :> {*commit-ops :ops *next-clock :clock})
-                    (local-transform> (termval *next-clock) $$commit-clock)
+                    (local-transform> [(keypath :commit-clock) (termval *next-clock)] $$indexer-config)
                     (local-transform> [(keypath *seq) (termval {:ops *commit-ops :pos 0})] $$commit-queue)
 
                (default>)

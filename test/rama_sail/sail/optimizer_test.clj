@@ -461,7 +461,7 @@
 
 (deftest test-type-lookup-rejects-constant-context
   (testing "type-lookup optimization is NOT applied when context is a constant"
-    ;; $$type-subjects doesn't track context, so specific context needs BGP
+    ;; the type view doesn't track context, so specific context needs BGP
     (let [query (str prefixes "
                  SELECT ?product
                  WHERE {
