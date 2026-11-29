@@ -1364,20 +1364,16 @@
 (defn bgp-limit-safe?
   "True when annotating this :bgp with :result-limit cannot change results.
 
-   find-bgp truncates quads BEFORE building bindings and deduplicating
-   (+set-agg), so the limit is sound only when distinct quads are guaranteed
-   to produce distinct bindings:
-   - the context position must be a constant or a variable; when it is nil
-     (no GRAPH clause) quads differing only by context collapse into one
-     binding, so truncating quads can under-produce results
-   - no variable may repeat across positions; repeated variables collapse
-     distinct quads into the same binding"
+   find-bgp truncates quads BEFORE building bindings, one binding per quad
+   (a bag: a triple in N graphs is N rows even without a GRAPH clause), so
+   any N quads give N valid rows. Not when a variable repeats across
+   positions: find-bgp would bind it positionally (compilation renames
+   repeats and filters with sameTerm, so a :bgp never has them in practice)."
   [plan]
   (let [{:keys [s p o c]} (:pattern plan)
         vars (filterv is-variable? [s p o c])]
-    (and (some? c)
-         (or (< (count vars) 2)
-             (apply distinct? vars)))))
+    (or (< (count vars) 2)
+        (apply distinct? vars))))
 
 ;; LIMIT over a chain of property lookups. Inner lookups can drop rows, so
 ;; truncating the driver cannot be exact. Instead the :slice carries cheaper
@@ -1485,8 +1481,7 @@
    target operator with :result-limit.
 
    Semantics-preserving targets:
-   - :bgp — only when `bgp-limit-safe?` holds (context bound or projected,
-     no repeated variables)
+   - :bgp — only when `bgp-limit-safe?` holds (no repeated variables)
    - :self-join — the executor truncates final output pairs after applying
      the pair filter, so any N of them satisfy LIMIT-without-ORDER
 

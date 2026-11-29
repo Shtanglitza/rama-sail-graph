@@ -40,7 +40,6 @@
      return false, RDF4J often raises a type error): the dataset and the
      constants use one literal datatype, xsd:integer;
    - LIMIT/OFFSET without a total order (nondeterministic);
-   - the same triple stored in several graphs (test-triple-in-several-graphs-divergence);
    - a BIND whose expression can fail, joined on its variable: failable BINDs
      bind ?x/?y, which no triple pattern uses (constant BINDs may bind any
      variable)."
@@ -95,11 +94,16 @@
     [""])))
 
 (def ^:private named-quads
-  "[s p o graph] local names; o is an IRI local name or an integer. No triple
-   is stored in two graphs (see test-triple-in-several-graphs-divergence)."
+  "[s p o graph] local names; o is an IRI local name or an integer. Some
+   triples are stored in several graphs (n1 :p n2 and n1 :r 1 also in the
+   default graph, n2 :p n5 in g1 and g2): outside GRAPH they match once per
+   graph, as in RDF4J."
   [["n2" "p" "n5" "g1"]
+   ["n2" "p" "n5" "g2"]
    ["n5" "q" "n1" "g1"]
+   ["n1" "p" "n2" "g1"]
    ["n2" "r" 3 "g2"]
+   ["n1" "r" 1 "g2"]
    ["n6" "s" 10 "g2"]])
 
 ;;; ---------------------------------------------------------------------------
@@ -628,20 +632,21 @@
     (try (f)
          (finally (apply! *mem* false) (apply! *rama* false) (wait-mb! *ipc*)))))
 
-(deftest test-triple-in-several-graphs-divergence
-  ;; DOCUMENTED DIVERGENCE. The same triple is stored in the default graph and
-  ;; in <g1>. Outside GRAPH, a pattern matches the default graph, which both
-  ;; engines treat as all graphs merged. SPARQL defines that graph as a SET of
-  ;; triples, which is what Rama returns (find-bgp collects with +set-agg);
-  ;; RDF4J's MemoryStore returns one row per stored copy.
+(deftest test-triple-in-several-graphs
+  ;; The same triple is stored in the default graph and in <g1>. Outside GRAPH
+  ;; a pattern matches every graph, and both engines return one row per stored
+  ;; copy. (SPARQL defines that graph as a SET of triples; Rama follows RDF4J:
+  ;; README, "RDF4J SAIL Compliance".)
   (with-extra-statements
     [["http://ex/n1" "http://ex/dup" "http://ex/n2" nil]
      ["http://ex/n1" "http://ex/dup" "http://ex/n2" "http://ex/g1"]]
     (fn []
       (let [q "SELECT ?s ?o WHERE { ?s <http://ex/dup> ?o }"
             row {"s" "http://ex/n1" "o" "http://ex/n2"}]
-        (is (= [row row] (oracle-rows q)) "RDF4J: one row per stored copy")
-        (is (= [row] (rama-rows (sparql->plan q))) "Rama: the merged default graph is a set")
+        (is (= [row row] (oracle-rows q) (rama-rows (sparql->plan q))) "one row per stored copy")
+        (testing "DISTINCT gives the set"
+          (let [q "SELECT DISTINCT ?s ?o WHERE { ?s <http://ex/dup> ?o }"]
+            (is (= [row] (oracle-rows q) (rama-rows (sparql->plan q))))))
         (testing "GRAPH ?g: both engines see the copy in <g1> only"
           (let [q "SELECT ?g WHERE { GRAPH ?g { ?s <http://ex/dup> ?o } }"]
             (is (= [{"g" "http://ex/g1"}] (oracle-rows q) (rama-rows (sparql->plan q))))))))))

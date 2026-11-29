@@ -242,6 +242,14 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     IRIs and custom datatypes are a type error), as in SPARQL, RDF4J and Jena.
 
 ### Fixed
+- **A triple stored in several graphs now matches once per graph on every query path.** Outside
+  `GRAPH`, a pattern returned such a triple once when the query ran in the Rama module and once per
+  graph when RDF4J evaluated it (fallback operators such as `MINUS`, or a transaction with pending
+  changes), so the same query's rows and `COUNT(*)` depended on the path it took. Both now return
+  one row per graph, as RDF4J's own stores do; the SPARQL spec's set semantics is one `DISTINCT`
+  away (README, "RDF4J SAIL Compliance"). This changes results for data with such triples. Also,
+  `LIMIT` over a single pattern without `GRAPH` now stops reading early, which was unsafe while
+  copies were merged.
 - **Deleting the last triple no longer leaves empty counter maps behind.** The indexer's occurrence
   counters (per predicate and subject, per predicate and object, per type and subject, per subject
   and type) removed a counter that reached 0 but kept its now-empty parent map, so every predicate,
