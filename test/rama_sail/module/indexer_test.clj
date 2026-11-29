@@ -162,6 +162,81 @@
           "predicate vanished — :total-predicates back to baseline"))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Occurrence counters ($$pred-subj-count, $$pred-obj-count,
+;;; $$type-subject-count, $$subject-type-count) never keep a 0: a counter that
+;;; reaches 0 is removed with its emptied parent map, and the add path treats
+;;; nil or 0 as a first occurrence.
+;;; ---------------------------------------------------------------------------
+
+(defn- has-key? [pstate-name k]
+  (boolean (rama/foreign-select-one [(keypath k) (view some?)] (pstate pstate-name))))
+
+(defn- pred-stat [p k]
+  (rama/foreign-select-one (keypath p k) (pstate "$$predicate-stats")))
+
+(defn- invoke [query-name arg]
+  (rama/foreign-invoke-query (rama/foreign-query *ipc* module-name query-name) arg))
+
+(deftest test-counters-pruned-on-last-delete-and-restored-on-readd
+  (testing "the last delete removes each counter and its parent map; a re-add is a first occurrence again"
+    (let [s (unique-iri "ctr-s")
+          p (unique-iri "ctr-p")
+          o (unique-iri "ctr-o")
+          t (unique-iri "ctr-type")
+          c (unique-iri "ctr-g")
+          append-both! (fn [op]
+                         (rama/foreign-append! (depot) [op [s p o c]])
+                         (rama/foreign-append! (depot) [op [s idx/RDF-TYPE-PREDICATE t c]]))]
+      (append-both! :add)
+      (is (settle! #(subject-present? s)))
+      (append-both! :del)
+      (settle! #(not (subject-present? s)))
+      (is (not (subject-present? s)) "both quads deleted")
+      (is (not (has-key? "$$pred-subj-count" p)) "$$pred-subj-count keeps no empty map for p")
+      (is (not (has-key? "$$pred-obj-count" p)) "$$pred-obj-count keeps no empty map for p")
+      (is (not (has-key? "$$type-subject-count" t)) "$$type-subject-count keeps no empty map for the type")
+      (is (not (has-key? "$$subject-type-count" s)) "$$subject-type-count keeps no empty map for s")
+      (is (not (has-key? "$$type-subjects" t)))
+      (is (not (has-key? "$$subject-types" s)))
+      (is (= 0 (pred-stat p :count)) "the predicate's stats row stays, at 0 (known empty)")
+      (is (= 0 (pred-stat p :distinct-subjects)))
+      (is (= 0 (pred-stat p :distinct-objects)))
+
+      (append-both! :add)
+      (is (settle! #(subject-present? s)))
+      (is (= 1 (pred-stat p :count)))
+      (is (= 1 (pred-stat p :distinct-subjects)) "the re-added (p, s) is a distinct subject again")
+      (is (= 1 (pred-stat p :distinct-objects)) "the re-added (p, o) is a distinct object again")
+      (is (= [s] (invoke "get-subjects-by-type" t)) "the type view lists s again")
+      (is (= [t] (invoke "get-types-of-subject" s)) "the subject view lists the type again"))))
+
+(deftest test-counters-decrement-while-other-graphs-hold-the-triple
+  (testing "deleting one of two graphs' copies keeps every counter at 1 and the views intact"
+    (let [s (unique-iri "ctr2-s")
+          p (unique-iri "ctr2-p")
+          o (unique-iri "ctr2-o")
+          t (unique-iri "ctr2-type")
+          c1 (unique-iri "ctr2-g1")
+          c2 (unique-iri "ctr2-g2")
+          ctr (fn [pstate-name k1 k2]
+                (rama/foreign-select-one (keypath k1 k2) (pstate pstate-name)))]
+      (doseq [c [c1 c2]]
+        (rama/foreign-append! (depot) [:add [s p o c]])
+        (rama/foreign-append! (depot) [:add [s idx/RDF-TYPE-PREDICATE t c]]))
+      (is (settle! #(= 2 (pred-stat p :count))))
+      (rama/foreign-append! (depot) [:del [s p o c1]])
+      (rama/foreign-append! (depot) [:del [s idx/RDF-TYPE-PREDICATE t c1]])
+      (is (settle! #(= 1 (pred-stat p :count))))
+      (is (= 1 (ctr "$$pred-subj-count" p s)))
+      (is (= 1 (ctr "$$pred-obj-count" p o)))
+      (is (= 1 (ctr "$$type-subject-count" t s)))
+      (is (= 1 (ctr "$$subject-type-count" s t)))
+      (is (= 1 (pred-stat p :distinct-subjects)) "s still has a triple with p")
+      (is (= 1 (pred-stat p :distinct-objects)))
+      (is (= [s] (invoke "get-subjects-by-type" t)))
+      (is (= [t] (invoke "get-types-of-subject" s))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; S4: :clear-ns must clear every partition
 ;;; ---------------------------------------------------------------------------
 
