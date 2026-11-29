@@ -162,7 +162,7 @@
           "predicate vanished — :total-predicates back to baseline"))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Occurrence counters ($$pred-subj-count, $$pred-obj-count,
+;;; Occurrence counters ($$predicate-stats :subjects / :objects,
 ;;; $$type-subject-count, $$subject-type-count) never keep a 0: a counter that
 ;;; reaches 0 is removed with its emptied parent map, and the add path treats
 ;;; nil or 0 as a first occurrence.
@@ -170,6 +170,9 @@
 
 (defn- has-key? [pstate-name k]
   (boolean (rama/foreign-select-one [(keypath k) (view some?)] (pstate pstate-name))))
+
+(defn- pred-counters-present? [p k]
+  (boolean (rama/foreign-select-one [(keypath p k) (view some?)] (pstate "$$predicate-stats"))))
 
 (defn- pred-stat [p k]
   (rama/foreign-select-one (keypath p k) (pstate "$$predicate-stats")))
@@ -192,12 +195,12 @@
       (append-both! :del)
       (settle! #(not (subject-present? s)))
       (is (not (subject-present? s)) "both quads deleted")
-      (is (not (has-key? "$$pred-subj-count" p)) "$$pred-subj-count keeps no empty map for p")
-      (is (not (has-key? "$$pred-obj-count" p)) "$$pred-obj-count keeps no empty map for p")
+      (is (not (pred-counters-present? p :subjects)) "p's stats row keeps no empty :subjects map")
+      (is (not (pred-counters-present? p :objects)) "p's stats row keeps no empty :objects map")
       (is (not (has-key? "$$type-subject-count" t)) "$$type-subject-count keeps no empty map for the type")
       (is (not (has-key? "$$subject-type-count" s)) "$$subject-type-count keeps no empty map for s")
-      (is (not (has-key? "$$type-subjects" t)))
-      (is (not (has-key? "$$subject-types" s)))
+      (is (= [] (invoke "get-subjects-by-type" t)))
+      (is (= [] (invoke "get-types-of-subject" s)))
       (is (= 0 (pred-stat p :count)) "the predicate's stats row stays, at 0 (known empty)")
       (is (= 0 (pred-stat p :distinct-subjects)))
       (is (= 0 (pred-stat p :distinct-objects)))
@@ -218,8 +221,7 @@
           t (unique-iri "ctr2-type")
           c1 (unique-iri "ctr2-g1")
           c2 (unique-iri "ctr2-g2")
-          ctr (fn [pstate-name k1 k2]
-                (rama/foreign-select-one (keypath k1 k2) (pstate pstate-name)))]
+          ctr (fn [pstate-name path] (rama/foreign-select-one path (pstate pstate-name)))]
       (doseq [c [c1 c2]]
         (rama/foreign-append! (depot) [:add [s p o c]])
         (rama/foreign-append! (depot) [:add [s idx/RDF-TYPE-PREDICATE t c]]))
@@ -227,10 +229,10 @@
       (rama/foreign-append! (depot) [:del [s p o c1]])
       (rama/foreign-append! (depot) [:del [s idx/RDF-TYPE-PREDICATE t c1]])
       (is (settle! #(= 1 (pred-stat p :count))))
-      (is (= 1 (ctr "$$pred-subj-count" p s)))
-      (is (= 1 (ctr "$$pred-obj-count" p o)))
-      (is (= 1 (ctr "$$type-subject-count" t s)))
-      (is (= 1 (ctr "$$subject-type-count" s t)))
+      (is (= 1 (ctr "$$predicate-stats" (keypath p :subjects s))))
+      (is (= 1 (ctr "$$predicate-stats" (keypath p :objects o))))
+      (is (= 1 (ctr "$$type-subject-count" (keypath t s))))
+      (is (= 1 (ctr "$$subject-type-count" (keypath s t))))
       (is (= 1 (pred-stat p :distinct-subjects)) "s still has a triple with p")
       (is (= 1 (pred-stat p :distinct-objects)))
       (is (= [s] (invoke "get-subjects-by-type" t)))

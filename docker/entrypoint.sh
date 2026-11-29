@@ -178,7 +178,23 @@ update() {
   old_target=$(status_field readTargetId)
   out=$(rama deploy --action update --jar "$APP/rama-sail-module.jar" --module "$MODULE" 2>&1) || true
   echo "$out"
-  echo "$out" | grep -q "deploy - Done!" || { echo "Update failed" >&2; exit 1; }
+  if ! echo "$out" | grep -q "deploy - Done!"; then
+    # The new code drops PStates the running module still has (0.2.0 merged
+    # several): Rama refuses the update (IncorrectlySpecifiedDeleteException,
+    # naming them) and keeps the old module running; the data cannot move over.
+    if echo "$out" | grep -q 'IncorrectlySpecifiedDeleteException'; then
+      cat >&2 <<'MSG'
+Update failed: this version changed the module's storage layout (PStates were
+merged), so the running module cannot be updated in place. Start from empty
+storage and load your data again:
+  docker compose down -v
+  docker compose up -d
+MSG
+    else
+      echo "Update failed" >&2
+    fi
+    exit 1
+  fi
   wait_for "the update to finish" 900 update_done
   echo "$MODULE is running the new code"
 }

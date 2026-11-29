@@ -500,15 +500,20 @@
 (defn get-predicate-stats-query-topology [topologies]
   (<<query-topology topologies "get-predicate-stats" [*predicate :> *stats]
                     (|hash *predicate)
-                    (local-select> [(keypath *predicate)] $$predicate-stats :> *stats)
+                    (local-select> [(keypath *predicate) (submap idx/predicate-stats-fields)]
+                                   $$predicate-stats :> *fields)
+                    ;; an unknown predicate selects {}: return nil, as before
+                    (not-empty *fields :> *stats)
                     (|origin)))
 
 (defn get-all-predicate-stats-query-topology [topologies]
   (<<query-topology topologies "get-all-predicate-stats" [:> *all-stats]
                     (|all)
-                    (local-select> [ALL] $$predicate-stats {:allow-yield? true} :> *entry)
+                    ;; submap: a row's occurrence counters are subindexed and cannot be read whole
+                    (local-select> [ALL (collect-one FIRST) LAST (submap idx/predicate-stats-fields)]
+                                   $$predicate-stats {:allow-yield? true} :> [*predicate *stats])
                     (|origin)
-                    (aggs/+map-agg (first *entry) (second *entry) :> *all-stats)))
+                    (aggs/+map-agg *predicate *stats :> *all-stats)))
 
 (defn get-global-stats-query-topology [topologies]
   (<<query-topology topologies "get-global-stats" [:> *stats]
@@ -526,14 +531,15 @@
 (defn get-subjects-by-type-query-topology [topologies]
   (<<query-topology topologies "get-subjects-by-type" [*type :> *subjects]
                     (|hash *type)
-                    ;; a missing type navigates to nil, and (vec nil) is []
-                    (local-select> [(keypath *type) (view vec)] $$type-subjects :> *subjects)
+                    ;; the subjects are the keys of the type's occurrence counts;
+                    ;; a missing type selects []
+                    (local-select> [(keypath *type) (subselect MAP-KEYS)] $$type-subject-count :> *subjects)
                     (|origin)))
 
 (defn get-types-of-subject-query-topology [topologies]
   (<<query-topology topologies "get-types-of-subject" [*subject :> *types]
                     (|hash *subject)
-                    (local-select> [(keypath *subject) (view vec)] $$subject-types :> *types)
+                    (local-select> [(keypath *subject) (subselect MAP-KEYS)] $$subject-type-count :> *types)
                     (|origin)))
 
 ;; --- GROUP BY / Aggregates ---

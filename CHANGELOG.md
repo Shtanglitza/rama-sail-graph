@@ -118,6 +118,20 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are shrunk to a minimal query. `RANDOM_QUERY_SEED` / `RANDOM_QUERY_COUNT` override the run.
 
 ### Changed
+- **Breaking: the indexer keeps 13 PStates instead of 18; redeploy from empty storage.** Every
+  microbatch pays a fixed cost per PState per task (mostly a disk sync) and RocksDB reserves disk per
+  PState, so fewer PStates make every write path cheaper: one write took 27% less time to become
+  visible on the in-process cluster on a laptop SSD (median 3.0 s against 4.2 s, 40 writes per run,
+  runs in ABBA order). `$$type-subjects` and `$$subject-types`
+  are gone: they held exactly the keys of `$$type-subject-count` and `$$subject-type-count`, which the
+  type-view queries now read. `$$pred-subj-count` and `$$pred-obj-count` moved into
+  `$$predicate-stats` as the subindexed maps `:subjects` and `:objects` of each predicate's row (read
+  a row's statistics with `submap` over `rama-sail.module.indexer/predicate-stats-fields`; a whole
+  row can no longer be selected). `$$commit-clock` is now `:commit-clock` in `$$indexer-config`.
+  Query results and statistics are unchanged. Rama cannot move data between PStates, so a module
+  running earlier code cannot be updated in place: destroy it, launch this version and reload the
+  data (Docker: `docker compose down -v`, then `up`; `docker compose run --rm deploy update` says
+  so instead of failing with Rama's error).
 - CI runs the integration tests as two parallel jobs, the module and query layer and the SAIL and
   server layer (`lein test :integration-module` / `:integration-sail`; `:integration` still runs
   both). The namespaces are listed once, in `integration-namespaces` in `project.clj`, and
