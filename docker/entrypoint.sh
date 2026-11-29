@@ -33,6 +33,7 @@ SPARQL_AUTH_TOKEN=${SPARQL_AUTH_TOKEN:-}
 if [ -n "$SPARQL_AUTH_TOKEN" ]; then SPARQL_ALLOW_UPDATES=${SPARQL_ALLOW_UPDATES:-true}
 else SPARQL_ALLOW_UPDATES=${SPARQL_ALLOW_UPDATES:-false}; fi
 SPARQL_CORS_ORIGIN=${SPARQL_CORS_ORIGIN:-*}
+SPARQL_SYNC_COMMITS=${SPARQL_SYNC_COMMITS:-true}   # UPDATE returns once visible; false for bulk loads
 
 # The SPARQL server is a Rama client: Rama's release jars, then ours, as
 # `rama runJava` orders them.
@@ -104,6 +105,7 @@ run_sparql() { # extra server flags
   set -- --port "$SPARQL_PORT" --cors-origin "$SPARQL_CORS_ORIGIN" "$@"
   [ "$SPARQL_ALLOW_UPDATES" = "true" ] && set -- "$@" --allow-updates
   [ -n "$SPARQL_AUTH_TOKEN" ] && set -- "$@" --auth-token "$SPARQL_AUTH_TOKEN"
+  [ "$SPARQL_SYNC_COMMITS" = "true" ] && set -- "$@" --sync-commits
   # shellcheck disable=SC2086
   exec java $NATIVE_ACCESS $SPARQL_JAVA_OPTS -Drama.home="$RAMA_HOME" \
     -Dlog4j.configurationFile="file:$APP/log4j2-server.properties" \

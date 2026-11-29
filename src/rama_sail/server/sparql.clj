@@ -695,11 +695,13 @@
 
 (defn- parse-args
   "Parse CLI arguments into a config map.
-   Value flags consume the next arg; `--allow-updates` is a boolean flag."
+   Value flags consume the next arg; `--allow-updates` and `--sync-commits`
+   are boolean flags."
   [args]
   (loop [args (seq args)
          config {:mode "ipc" :port 7200 :rama-port 1973
-                 :allow-updates false :auth-token nil :cors-origin "*"}]
+                 :allow-updates false :sync-commits false
+                 :auth-token nil :cors-origin "*"}]
     (if-not args
       config
       (let [[flag val & more] args]
@@ -709,6 +711,7 @@
           "--host"          (recur more (assoc config :host val))
           "--rama-port"     (recur more (assoc config :rama-port (parse-long-arg flag val)))
           "--allow-updates" (recur (next args) (assoc config :allow-updates true))
+          "--sync-commits"  (recur (next args) (assoc config :sync-commits true))
           "--auth-token"    (recur more (assoc config :auth-token val))
           "--cors-origin"   (recur more (assoc config :cors-origin val))
           ;; skip unknown flags (advance by one)
@@ -721,14 +724,15 @@
         conn-state (case (:mode config)
                      "ipc" (do
                              (println "Starting IPC cluster...")
-                             (conn/start-ipc!))
+                             (conn/start-ipc! {:sync-commits (:sync-commits config)}))
                      "cluster" (do
                                  (println (str "Connecting to cluster at "
                                                (or (:host config) "localhost") ":"
                                                (:rama-port config) "..."))
                                  (conn/start-cluster!
                                   {:host (or (:host config) "localhost")
-                                   :port (:rama-port config)})))
+                                   :port (:rama-port config)
+                                   :sync-commits (:sync-commits config)})))
         repo (:repo conn-state)
         server-options {:allow-updates (:allow-updates config)
                         :auth-token    (:auth-token config)
@@ -740,6 +744,9 @@
     ;; Surface the security posture and warn on the risky combination:
     ;; writable + wildcard CORS + no token = any web page can mutate the store.
     (println (str "Updates: " (if (:allow-updates config) "ENABLED" "disabled (read-only)")))
+    (println (str "SPARQL UPDATE: " (if (:sync-commits config)
+                                      "returns once the change is visible (--sync-commits)"
+                                      "returns before the change is visible (add --sync-commits to wait)")))
     (when (:allow-updates config)
       (if (:auth-token config)
         (println "Update auth: Bearer token required")

@@ -9,7 +9,8 @@
             [rama-sail.sail.optimization :as opt :refer [*predicate-stats* *global-stats* optimize-plan]]
             [rama-sail.sail.serialization :as ser :refer [val->str str->val DEFAULT-CONTEXT-VAL VF]]
             [rama-sail.sail.triple-refs :as triple-refs])
-  (:import (java.util Iterator)
+  (:import (com.rpl.rama.test InProcessCluster)
+           (java.util Iterator)
            (java.util.function Supplier)
            (org.eclipse.rdf4j.common.transaction IsolationLevels)
            (org.eclipse.rdf4j.query QueryInterruptedException)
@@ -340,12 +341,86 @@
 ;;; 5. SAIL Connection & Factory
 ;;; -----------------------------------------------------------------------------
 
+(defn- depot-end-offsets
+  "partition -> end offset, for every partition of `depot`."
+  [depot]
+  (into {} (for [part (range (:num-partitions (rama/foreign-object-info depot)))]
+             [part (:end-offset (rama/foreign-depot-partition-info depot part))])))
+
+(defn- processed-past?
+  "True when microbatch topology `topology` has committed every record of
+   `depot-name` below `targets` (partition -> offset). Reads
+   rama/microbatch-depot-info, which reports per partition the offset range of
+   the topology's latest microbatch: records below its start offset belong to
+   earlier, committed microbatches whether the latest one is still running or
+   not (at most one extra microbatch of waiting)."
+  [cluster module-name topology depot-name targets]
+  (let [parts (get-in (rama/microbatch-depot-info cluster module-name topology)
+                      [module-name depot-name])]
+    (every? (fn [[part target]]
+              (let [etls (vals (get parts part))]
+                (and (seq etls)
+                     (every? #(>= (long (:start-offset %)) (long target)) etls))))
+            targets)))
+
+(defn- await-processed!
+  "Waits until `topology` has committed every record appended to `depot` so
+   far (by any client). Returns false at `deadline`."
+  [cluster module-name topology depot depot-name deadline]
+  (let [targets (depot-end-offsets depot)]
+    (loop []
+      (cond
+        (processed-past? cluster module-name topology depot-name targets) true
+        (> (System/currentTimeMillis) deadline) false
+        :else (do (Thread/sleep 20) (recur))))))
+
+(defn- await-commit-applied!
+  "The commit barrier that works on a real cluster (:sync-commits :applied).
+   Waits until the indexer has committed every *triple-depot record appended
+   so far, then, as long as commits or graph clears are still queued (they are
+   applied in bounded slices over later microbatches), until they are not and
+   the microbatch that applied the last slice has committed; and until the ns-indexer has committed the *namespace-depot
+   records. The commit is durable before this runs, so a timeout or an error
+   here only means visibility is unconfirmed: it is logged, and the commit
+   still succeeds."
+  [cluster {:keys [module-name timeout-ms pending-clears-qt]} pending-commits-qt
+   triple-depot ns-depot triple-ops? ns-ops?]
+  (let [deadline (+ (System/currentTimeMillis) timeout-ms)
+        pending? (fn [qt] (and qt (pos? (long (rama/foreign-invoke-query qt)))))
+        timed-out #(log/warn "Commit appended, but not yet visible after" timeout-ms
+                             "ms; it will be applied, after this commit returns")]
+    (try
+      (when triple-ops?
+        (loop [saw-pending? false]
+          (if-not (await-processed! cluster module-name "indexer" triple-depot "*triple-depot" deadline)
+            (timed-out)
+            (if (or (pending? pending-commits-qt) (pending? pending-clears-qt))
+              (if (> (System/currentTimeMillis) deadline)
+                (timed-out)
+                (do (Thread/sleep 20) (recur true)))
+              ;; A zero count is read on the commit-log task; the microbatch
+              ;; that applied the last slice may not be exposed on every task
+              ;; yet. One more offsets wait (the slice's wake-up record is
+              ;; behind the end offsets now) means a later microbatch began,
+              ;; so that one committed everywhere.
+              (when (and saw-pending?
+                         (not (await-processed! cluster module-name "indexer" triple-depot
+                                                "*triple-depot" deadline)))
+                (timed-out))))))
+      (when (and ns-ops?
+                 (not (await-processed! cluster module-name "ns-indexer" ns-depot "*namespace-depot" deadline)))
+        (timed-out))
+      (catch Exception e
+        (log/warn e "Commit appended, but waiting for it to become visible failed;"
+                  "it will be applied, possibly after this commit returns")))))
+
 (defn- create-connection [parent-sail ipc triple-depot query-qt list-contexts-qt count-statements-qt
                           ns-depot get-ns-qt list-ns-qt
                           get-all-stats-qt get-global-stats-qt
                           timeout-ms sync-config write-config]
   ;; Transaction buffers - operations are buffered until commit
-  ;; sync-config: {:enabled true :module-name "..." :pending-clears-qt query-or-nil}
+  ;; sync-config: nil, or {:mode :record-count|:applied :module-name "..." :timeout-ms n
+  ;;               :pending-clears-qt query-or-nil}
   ;; write-config: {:pending-commits-qt query-or-nil :chunk-size n}; the query exists
   ;; only on a module that accepts :commit records (see commit-depot-records)
   ;; Statistics are fetched lazily on first query and cached for connection lifetime
@@ -682,8 +757,9 @@
                                                    (:chunk-size write-config))]
                 (rama/foreign-append! triple-depot record)
                 (swap! committed-triple-ops + (record-op-count record)))))
-          ;; In sync mode, ALWAYS wait for microbatch processing to complete.
-          ;; Even with 0 triple ops, we must sync to ensure any pending microbatches
+          ;; :record-count mode (in-process cluster): ALWAYS wait for microbatch
+          ;; processing to complete. Even with 0 triple ops, we must sync to
+          ;; ensure any pending microbatches
           ;; from previous commits (e.g., other SAIL instances) are fully visible.
           ;; Without this barrier, list-contexts may see stale PState data.
           ;;
@@ -695,7 +771,7 @@
           ;; Queued commits and graph clears are applied in bounded slices over
           ;; several microbatches, and the indexer appends a wake-up record per
           ;; slice, so repeat the barrier until neither is pending.
-          (when (:enabled sync-config)
+          (when (= :record-count (:mode sync-config))
             (let [module-name (:module-name sync-config)
                   num-partitions (:num-partitions (rama/foreign-object-info triple-depot))
                   wait-fn (requiring-resolve 'com.rpl.rama.test/wait-for-microbatch-processed-count)
@@ -715,8 +791,8 @@
               (doseq [op ns-ops]
                 (rama/foreign-append! ns-depot op)
                 (swap! committed-ns-ops inc))))
-          ;; In sync mode, ALWAYS wait for ns-indexer too (same reasoning as indexer above)
-          (when (and (:enabled sync-config) (pos? ns-op-count))
+          ;; :record-count mode: ALWAYS wait for ns-indexer too (same reasoning as indexer above)
+          (when (and (= :record-count (:mode sync-config)) (pos? ns-op-count))
             (let [module-name (:module-name sync-config)
                   num-partitions (:num-partitions (rama/foreign-object-info ns-depot))
                   total (reduce + (for [part (range num-partitions)]
@@ -724,6 +800,13 @@
                   wait-fn (requiring-resolve 'com.rpl.rama.test/wait-for-microbatch-processed-count)]
               (log/debug "Sync mode: waiting for ns-indexer record count" total)
               (wait-fn ipc module-name "ns-indexer" total)))
+
+          ;; Cluster-safe barrier: only when this commit appended something
+          ;; (a commit that changed nothing has nothing to read back).
+          (when (and (= :applied (:mode sync-config))
+                     (or (pos? op-count) (pos? ns-op-count)))
+            (await-commit-applied! ipc sync-config (:pending-commits-qt write-config)
+                                   triple-depot ns-depot (pos? op-count) (pos? ns-op-count)))
 
           ;; Only clear buffers after successful commit
           (reset! pending-ops [])
@@ -941,9 +1024,24 @@
   "Create a RamaSail backed by a Rama module.
    Options:
      :query-timeout-ms - Query timeout in milliseconds (default: 60000)
-     :sync-commits     - If true, wait for microbatch processing after each commit.
-                         Use this in tests to ensure data is immediately visible.
-                         Requires com.rpl.rama.test namespace to be available.
+     :sync-commits     - Make commit return only once its changes are visible to
+                         queries (read-your-own-writes). Values:
+                           false    - return as soon as the ops are appended
+                                      (default; visible a microbatch later)
+                           true     - :record-count on an in-process cluster,
+                                      :applied otherwise
+                           :applied - wait until the indexers have committed
+                                      the commit's depot records
+                                      (rama/microbatch-depot-info); works on a
+                                      real cluster. Also waits out queued
+                                      commits and graph clears, so on a busy
+                                      store it waits for other writers too.
+                           :record-count - wait for the indexer's processed
+                                      record count (com.rpl.rama.test; in-process
+                                      cluster only, cheapest; used by the tests)
+     :sync-timeout-ms  - Longest a commit waits in :applied mode (default: the
+                         query timeout). The commit is durable by then; on a
+                         timeout it returns anyway and logs a warning.
      :commit-chunk-size - Most ops per :commit depot record (default 5000). A
                          commit up to this size is one record, appended
                          all-or-nothing; a larger one is split.
@@ -952,17 +1050,23 @@
    (a module that predates commit records would drop them)."
   ([ipc module-name]
    (create-rama-sail ipc module-name {}))
-  ([ipc module-name {:keys [query-timeout-ms sync-commits commit-chunk-size]
+  ([ipc module-name {:keys [query-timeout-ms sync-commits sync-timeout-ms commit-chunk-size]
                      :or {query-timeout-ms DEFAULT-QUERY-TIMEOUT-MS
                           sync-commits false
                           commit-chunk-size DEFAULT-COMMIT-CHUNK-SIZE}}]
    {:pre [(some? ipc)
+          (contains? #{false nil true :applied :record-count} sync-commits)
+          (or (nil? sync-timeout-ms) (and (number? sync-timeout-ms) (pos? sync-timeout-ms)))
           (and (string? module-name) (not (str/blank? module-name)))
           (and (number? query-timeout-ms) (pos? query-timeout-ms))
           (pos-int? commit-chunk-size)]}
-   (log/info "Creating RamaSail for module:" module-name "with timeout:" query-timeout-ms "ms"
-             (if sync-commits " (sync-commits enabled)" " (sync-commits disabled)"))
-   (let [depot               (rama/foreign-depot ipc module-name "*triple-depot")
+   (let [sync-mode (case sync-commits
+                     (false nil) nil
+                     true (if (instance? InProcessCluster ipc) :record-count :applied)
+                     sync-commits)
+         _ (log/info "Creating RamaSail for module:" module-name "with timeout:" query-timeout-ms "ms"
+                     (str "(sync-commits " (if sync-mode (name sync-mode) "disabled") ")"))
+         depot               (rama/foreign-depot ipc module-name "*triple-depot")
          qt                  (rama/foreign-query ipc module-name "execute-plan")
          list-contexts-qt    (rama/foreign-query ipc module-name "list-contexts")
          count-statements-qt (rama/foreign-query ipc module-name "count-statements")
@@ -973,12 +1077,14 @@
          ns-depot            (rama/foreign-depot ipc module-name "*namespace-depot")
          get-ns-qt           (rama/foreign-query ipc module-name "get-namespace")
          list-ns-qt          (rama/foreign-query ipc module-name "list-namespaces")
-         ;; Sync config for synchronous commits in test mode. The barrier target
-         ;; is derived from depot end-offsets at commit time (see commitInternal),
-         ;; so no cross-instance counters are needed.
-         sync-config (when sync-commits
-                       {:enabled true
+         ;; Sync config (see :sync-commits). :record-count derives its target
+         ;; from depot end-offsets at commit time (see commitInternal); :applied
+         ;; compares them with rama/microbatch-depot-info. Neither needs
+         ;; cross-instance counters.
+         sync-config (when sync-mode
+                       {:mode sync-mode
                         :module-name module-name
+                        :timeout-ms (or sync-timeout-ms query-timeout-ms)
                         ;; absent on a module older than bounded graph clears
                         :pending-clears-qt (try (rama/foreign-query ipc module-name "pending-clear-count")
                                                 (catch Exception _ nil))})
