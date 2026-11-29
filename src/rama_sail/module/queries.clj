@@ -111,7 +111,7 @@
                           (else>)
                           (identity *all-quads :> *quads))
                     ;; When result-limit is set, truncate quads before building bindings
-                    ;; to avoid per-row binding construction and +set-agg dedup cost
+                    ;; to avoid per-row binding construction (one binding per quad)
                     (<<if (some? *result-limit)
                           (identity (vec (take *result-limit *quads)) :> *limited-quads)
                           (else>)
@@ -123,8 +123,11 @@
                     (<<if (nil? *o-const) (assoc *b-2 *o *f-o :> *b-3) (else>) (identity *b-2 :> *b-3))
                     (<<if (and> (some? *c) (str/starts-with? *c "?"))
                           (assoc *b-3 *c *f-c :> *b-final) (else>) (identity *b-3 :> *b-final))
+                    ;; A bag, one row per quad: a triple stored in N graphs matches a
+                    ;; pattern without GRAPH N times, as in RDF4J (README, "RDF4J SAIL
+                    ;; Compliance"). Set semantics is what DISTINCT is for.
                     (|origin)
-                    (aggs/+set-agg *b-final :> *bindings)))
+                    (aggs/+vec-agg *b-final :> *bindings)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Hash Join Implementation
@@ -174,7 +177,7 @@
 (defn- bag-concat
   "Bag-preserving concatenation for result combiners. The accumulator can be
    the first input itself rather than the init value, and some operators
-   return sets (:singleton is #{{}}, find-bgp collects with +set-agg); `into`
+   return sets (:singleton is #{{}}, :empty is #{}); `into`
    a set would silently de-duplicate the other input's rows, so the
    accumulator is always made a vector first."
   [v1 v2]
@@ -536,6 +539,16 @@
                     (local-select> [(keypath *type) (subselect MAP-KEYS)] $$type-subject-count :> *subjects)
                     (|origin)))
 
+(defn get-type-subject-counts-query-topology
+  "[subject n] pairs of a type: n is the number of graphs holding
+   `subject rdf:type type`, so a :type-lookup can return one row per stored
+   copy like any other pattern without GRAPH."
+  [topologies]
+  (<<query-topology topologies "get-type-subject-counts" [*type :> *pairs]
+                    (|hash *type)
+                    (local-select> [(keypath *type) (subselect ALL)] $$type-subject-count :> *pairs)
+                    (|origin)))
+
 (defn get-types-of-subject-query-topology [topologies]
   (<<query-topology topologies "get-types-of-subject" [*subject :> *types]
                     (|hash *subject)
@@ -847,6 +860,7 @@
   (get-all-predicate-stats-query-topology topologies)
   (get-global-stats-query-topology topologies)
   (get-subjects-by-type-query-topology topologies)
+  (get-type-subject-counts-query-topology topologies)
   (get-types-of-subject-query-topology topologies)
   (group-query-topology topologies)
   (arbitrary-length-path-query-topology topologies)
@@ -939,8 +953,8 @@
 
                               (case> :type-lookup)
                               (identity *plan :> {*type-iri :type-iri *subject-var :subject-var})
-                              (invoke-query "get-subjects-by-type" *type-iri :> *subjects)
-                              (qh/subjects-to-bindings *subjects *subject-var :> *results)
+                              (invoke-query "get-type-subject-counts" *type-iri :> *pairs)
+                              (qh/subject-counts-to-bindings *pairs *subject-var :> *results)
 
                               (case> :values)
                               (get *plan :bindings :> *results)

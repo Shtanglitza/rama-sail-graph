@@ -105,6 +105,7 @@ _:b2 <http://ex/w7c> \"X\" .
 
 (def ^:dynamic *rama* nil)
 (def ^:dynamic *mem* nil)
+(def ^:dynamic *ipc* nil)
 
 (defn- parity-fixture [f]
   (let [model (build-model)
@@ -119,7 +120,7 @@ _:b2 <http://ex/w7c> \"X\" .
           (with-open [c (.getConnection rr)]
             (.begin c) (.add c model (make-array Resource 0)) (.commit c))
           (wait-mb! ipc)
-          (binding [*rama* rr *mem* mem] (f))
+          (binding [*rama* rr *mem* mem *ipc* ipc] (f))
           (finally (.shutDown rr) (.shutDown mem)))))))
 
 (use-fixtures :once parity-fixture)
@@ -274,3 +275,83 @@ _:b2 <http://ex/w7c> \"X\" .
           (is (every? both? r)))))
     (testing "OPTIONAL keeps unmatched rows, so LIMIT is met by the first attempt"
       (is (= 5 (count (rows *rama* (str P "SELECT ?s { ?s :lp ?a OPTIONAL { ?s :lq ?b } } LIMIT 5"))))))))
+
+(defn- with-statements
+  "Add `stmts` ([s p o g?], local names under http://ex/ or full IRIs, g nil for the default
+   graph; o a string literal when it starts with \") to BOTH stores, run f,
+   then remove them again, so the shared dataset stays unchanged."
+  [stmts f]
+  (let [vf (SimpleValueFactory/getInstance)
+        iri #(.createIRI vf (if (.contains ^String % "://") % (str "http://ex/" %)))
+        value #(if (= \" (first %)) (.createLiteral vf ^String (subs % 1)) (iri %))
+        apply! (fn [repo add?]
+                 (with-open [c (.getConnection ^SailRepository repo)]
+                   (.begin c)
+                   (doseq [[s p o g] stmts]
+                     (let [ctx (into-array Resource (if g [(iri g)] []))]
+                       (if add?
+                         (.add c ^Resource (iri s) ^org.eclipse.rdf4j.model.IRI (iri p)
+                               ^org.eclipse.rdf4j.model.Value (value o) ^"[Lorg.eclipse.rdf4j.model.Resource;" ctx)
+                         (.remove c ^Resource (iri s) ^org.eclipse.rdf4j.model.IRI (iri p)
+                                  ^org.eclipse.rdf4j.model.Value (value o) ^"[Lorg.eclipse.rdf4j.model.Resource;" ctx))))
+                   (.commit c)))]
+    (apply! *mem* true) (apply! *rama* true) (wait-mb! *ipc*)
+    (try (f)
+         (finally (apply! *mem* false) (apply! *rama* false) (wait-mb! *ipc*)))))
+
+(def ^:private RDF-TYPE "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+
+(def ^:private multi-graph-statements
+  "Triples stored in several graphs (nil = the default graph). Outside GRAPH a
+   pattern matches every graph, and RDF4J returns one row per stored copy."
+  (let [t #(vector %1 RDF-TYPE %2 %3)]
+    [["d1" "dp" "d2" nil] ["d1" "dp" "d2" "dg1"] ["d1" "dp" "d2" "dg2"]
+     ["d2" "dp" "d3" "dg1"] ["d2" "dp" "d3" "dg2"]
+     ["d3" "dp" "d1" nil]
+     ["d1" "dr" "\"x" nil] ["d1" "dr" "\"x" "dg1"]
+     ["d2" "dr" "\"y" "dg2"]
+     ["d2" "dq" "d4" nil]
+     (t "d1" "DupType" nil) (t "d1" "DupType" "dg1") (t "d2" "DupType" "dg2")]))
+
+(deftest test-triple-in-several-graphs-parity
+  ;; A triple stored in N graphs matches a default-graph pattern N times, as in
+  ;; RDF4J (SPARQL itself defines the default graph as a set: README, "RDF4J SAIL
+  ;; Compliance"). Each case targets one Rama operator.
+  (with-statements
+    multi-graph-statements
+    (fn []
+      (let [Q #(str P "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> " %)]
+        (testing "single pattern (find-bgp), with and without constants"
+          (is (= 3 (count (parity! (Q "SELECT ?o { :d1 :dp ?o }")))))
+          (is (= 6 (count (parity! (Q "SELECT ?s ?o { ?s :dp ?o }")))))
+          (parity! (Q "SELECT ?s { ?s :dp :d2 }"))
+          (parity! (Q "SELECT ?s ?p { ?s ?p :d2 }"))
+          (is (= [{"n" "\"6\"^^<http://www.w3.org/2001/XMLSchema#integer>"}]
+                 (parity! (Q "SELECT (COUNT(*) AS ?n) { ?s :dp ?o }"))))
+          (parity! (Q "SELECT ?s ?o { ?s :dp ?o } ORDER BY ?s ?o") true))
+        (testing "DISTINCT and GRAPH are unaffected"
+          (is (= 3 (count (parity! (Q "SELECT DISTINCT ?s ?o { ?s :dp ?o }")))))
+          (is (= 4 (count (parity! (Q "SELECT ?g ?s ?o { GRAPH ?g { ?s :dp ?o } }")))))
+          (is (= 1 (count (parity! (Q "SELECT ?o { GRAPH :dg1 { :d1 :dp ?o } }"))))))
+        (testing "joins"
+          (parity! (Q "SELECT * { ?s :dp ?o . ?o :dp ?x }"))
+          (parity! (Q "SELECT * { ?s :dp ?o . ?o :dq ?x }"))
+          (parity! (Q "SELECT * { ?s :dp ?o . ?s :dr ?x }"))
+          (parity! (Q "SELECT * { ?a :dp ?o . ?b :dp ?o }"))
+          (parity! (Q "SELECT * { ?a :dp ?o . ?b :dp ?o FILTER(?a != ?b) }"))
+          (parity! (Q "SELECT * { ?s :dp ?o OPTIONAL { ?s :dr ?x } }"))
+          (parity! (Q "SELECT * { ?s :dp ?o OPTIONAL { ?o :dr ?x } }"))
+          (parity! (Q "SELECT * { { ?s :dp ?o } UNION { ?s :dr ?o } }")))
+        (testing "rdf:type lookups"
+          (is (= 3 (count (parity! (Q "SELECT ?s { ?s rdf:type :DupType }")))))
+          (parity! (Q "SELECT ?s ?t { ?s a ?t . ?s :dp :d2 }"))
+          (parity! (Q "SELECT ?s ?o { ?s a :DupType . ?s :dp ?o }"))
+          (parity! (Q "SELECT ?t { :d1 a ?t }")))
+        (testing "aggregates and LIMIT"
+          (parity! (Q "SELECT ?s (COUNT(?o) AS ?n) { ?s :dp ?o } GROUP BY ?s"))
+          (is (= 4 (count (rows *rama* (Q "SELECT ?s ?o { ?s :dp ?o } LIMIT 4")))))
+          (is (= [{}] (rows *rama* (Q "SELECT * { :d1 :dp :d2 } LIMIT 1")))))
+        (testing "property paths"
+          (parity! (Q "SELECT ?s ?o { ?s :dp+ ?o }"))
+          (parity! (Q "SELECT ?s ?o { ?s :dp* ?o }"))
+          (parity! (Q "SELECT ?o { :d1 :dp/:dp ?o }")))))))

@@ -412,6 +412,14 @@ RamaSail passes 41 of 41 tests in the RDF4J **RDFStoreTest** compliance suite (`
 
 Some unsupported operators are automatically handled by falling back to RDF4J's `DefaultEvaluationStrategy`, which evaluates locally via `getStatements`. This ensures correct results but without distributed execution benefits. `SERVICE` is a special case and is currently rejected explicitly rather than evaluated through fallback.
 
+**A triple stored in several graphs** matches a pattern outside `GRAPH` once per graph that holds
+it, as in RDF4J's MemoryStore and NativeStore: with `:a :p :b` in the default graph and in `:g`,
+`SELECT * { ?s :p ?o }` returns two rows and `COUNT(*)` counts 2. The SPARQL spec defines the default
+graph as the merge of the graphs, a set, which would give one row; RamaSail follows RDF4J so results do
+not change when an application moves between RDF4J stores, and so the Rama path and RDF4J's own
+evaluation (used for fallback operators and transactions with pending changes) agree. Use `DISTINCT`
+for set semantics. `GRAPH ?g { ... }` is unaffected: it returns one row per graph either way.
+
 REPL verification showed that basic nested `SELECT` subqueries can compile into Rama plans and run server-side, so subquery support is at least partial and should not be described as fallback-only.
 
 ### W3C RDF 1.2 and SPARQL 1.2 Conformance

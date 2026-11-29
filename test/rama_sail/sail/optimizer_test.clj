@@ -518,17 +518,17 @@
         (is (= 10 (:result-limit bgp))
             "Context-variable BGP should have :result-limit 10")))))
 
-(deftest test-no-push-limit-to-wildcard-context-bgp
-  (testing "LIMIT does NOT push to a BGP without a GRAPH clause"
-    ;; find-bgp truncates quads before dedup; quads differing only by
-    ;; context collapse to one binding, so truncation can under-produce.
+(deftest test-push-limit-to-wildcard-context-bgp
+  (testing "LIMIT pushes :result-limit to a BGP without a GRAPH clause"
+    ;; find-bgp returns one row per quad (a triple in two graphs is two rows),
+    ;; so any N quads are N valid rows.
     (let [query "SELECT * WHERE { ?s ?p ?o } LIMIT 10"
           raw-plan (parse-and-plan query)
           optimized (opt/optimize-plan raw-plan)]
       (let [bgp (find-bgp-node optimized)]
         (is (some? bgp) "Plan should contain a BGP")
-        (is (nil? (:result-limit bgp))
-            "Wildcard-context BGP should NOT have :result-limit")))))
+        (is (= 10 (:result-limit bgp))
+            "Wildcard-context BGP should have :result-limit 10")))))
 
 (deftest test-no-push-limit-to-repeated-variable-bgp
   (testing "LIMIT does NOT push to a BGP with a repeated variable"

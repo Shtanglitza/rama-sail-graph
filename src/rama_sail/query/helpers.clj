@@ -20,11 +20,11 @@
       (when (every? some? values)
         values))))
 
-(defn subjects-to-bindings
-  "Convert a collection of subject values to a set of binding maps.
-   Each binding is {var-name subject-value}."
-  [subjects var-name]
-  (set (map (fn [s] {var-name s}) subjects)))
+(defn subject-counts-to-bindings
+  "Bindings {var-name subject} from [subject n] pairs, each repeated n times
+   (n = the graphs holding the type triple: one row per stored copy)."
+  [pairs var-name]
+  (into [] (mapcat (fn [[s n]] (repeat n {var-name s}))) pairs))
 
 (defn compatible-bindings?
   "SPARQL solution compatibility: two bindings are compatible when every
@@ -253,11 +253,12 @@
   (into #{} (keep #(get % subject-var) bindings)))
 
 (defn pairs-to-grouped-map
-  "Convert a vector of [subject object] pairs to a map of {subject -> #{objects}}.
-   Groups all objects by their subject for efficient lookup."
+  "Convert a vector of [subject object] pairs to a map of {subject -> [objects]}.
+   Groups all objects by their subject for efficient lookup. Repeated pairs
+   stay repeated: batch-lookup returns one pair per graph holding the triple."
   [pairs]
   (reduce (fn [acc [subj obj]]
-            (update acc subj (fnil conj #{}) obj))
+            (update acc subj (fnil conj []) obj))
           {}
           pairs))
 
@@ -275,7 +276,7 @@
    (let [lookup-map (pairs-to-grouped-map lookup-pairs)]
      (into []
            (mapcat (fn [binding]
-                     ;; objs is a set of objects (may be 1 or more)
+                     ;; objs: every matching object, once per graph holding the triple
                      (if-let [objs (get lookup-map (get binding subject-var))]
                        (map (fn [obj] (assoc binding object-var obj)) objs)
                        (when optional? [binding]))))

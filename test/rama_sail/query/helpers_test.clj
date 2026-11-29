@@ -258,4 +258,13 @@
              (merge-rows true))))
     (testing "duplicate input rows stay duplicated (bag semantics)"
       (is (= {{"?s" "<b>"} 2}
-             (frequencies (qh/batch-enrich-merge-results [{"?s" "<b>"} {"?s" "<b>"}] [] "?s" "?o" true)))))))
+             (frequencies (qh/batch-enrich-merge-results [{"?s" "<b>"} {"?s" "<b>"}] [] "?s" "?o" true)))))
+    (testing "a repeated pair (the triple in two graphs) gives two rows"
+      (is (= {{"?s" "<a>" "?o" "1"} 2}
+             (frequencies (qh/batch-enrich-merge-results [{"?s" "<a>"}] [["<a>" "1"] ["<a>" "1"]] "?s" "?o")))))))
+
+(deftest test-subject-counts-to-bindings
+  (testing "each subject once per graph holding its type triple"
+    (is (= {{"?x" "<a>"} 2 {"?x" "<b>"} 1}
+           (frequencies (qh/subject-counts-to-bindings [["<a>" 2] ["<b>" 1]] "?x"))))
+    (is (= [] (qh/subject-counts-to-bindings [] "?x")))))
