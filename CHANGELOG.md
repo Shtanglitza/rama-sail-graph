@@ -19,6 +19,15 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an optional `--auth-token` (Bearer) gate, and a configurable `--cors-origin`.
 
 ### Added
+- **SPARQL UPDATE can wait until its change is visible, on a real cluster too.** `--sync-commits`
+  on the server makes an update return only once a query sent after it sees the change. It is on by
+  default in Docker (`SPARQL_SYNC_COMMITS=false` turns it off, e.g. for bulk loads) and off by
+  default elsewhere. The SAIL's `:sync-commits` used Rama's test API, so it
+  worked only on an in-process cluster; it now has an `:applied` mode, picked by `true` on a real
+  cluster, that compares the depot partitions' end offsets with the indexers' processed offsets
+  (`rama/microbatch-depot-info`) and then waits until no commit or graph clear is queued. Namespace
+  changes are covered the same way. The commit is durable before the wait, so a wait that times out
+  (`:sync-timeout-ms`, default the query timeout) logs a warning instead of failing the commit.
 - **Docker quickstart**: a `Dockerfile` that builds the module and the SPARQL server from
   source, and a `docker-compose.yml` for a single-node Rama cluster (ZooKeeper, conductor, one
   supervisor, module deploy, SPARQL endpoint). The same image also runs the endpoint on an

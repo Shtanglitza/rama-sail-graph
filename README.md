@@ -125,6 +125,7 @@ Server flags:
 | `--allow-updates` | off | Enable SPARQL UPDATE and Graph Store writes; otherwise they return `403`. |
 | `--auth-token <t>` | none | When set, UPDATE and Graph Store writes require `Authorization: Bearer <t>` (else `401`). |
 | `--cors-origin <o>` | `*` | Value for `Access-Control-Allow-Origin`; set a specific origin when updates are enabled. |
+| `--sync-commits` | off | SPARQL UPDATE returns only once the change is visible to queries (read-your-own-writes), on an in-process cluster and on a real one. Without it an update returns as soon as it is stored and becomes visible a microbatch later (about 0.5 s on the Docker cluster). Graph Store writes always wait. |
 
 > **Note:** The endpoint is **read-only by default** — a form-encoded POST is a CORS "simple request", so leaving UPDATE open would let any web page issue `DELETE WHERE { ?s ?p ?o }`. Enable writes explicitly with `--allow-updates`, and gate them with `--auth-token` and a non-wildcard `--cors-origin`. The endpoint still provides no rate limiting or transport security (TLS); front it with a reverse proxy for internet-facing deployments.
 
@@ -183,6 +184,7 @@ The Rama Cluster UI is at http://localhost:8888. Ports are published on `127.0.0
 | `SPARQL_AUTH_TOKEN` | none | Bearer token for writes (`--auth-token`). Setting it also enables writes. |
 | `SPARQL_ALLOW_UPDATES` | `true` with a token, else `false` | `true` without a token opens writes to anyone who can reach the port, web pages included (see the note above). |
 | `SPARQL_CORS_ORIGIN` | `*` | `--cors-origin` |
+| `SPARQL_SYNC_COMMITS` | `true` | SPARQL UPDATE returns once the change is visible to queries (`--sync-commits`), about 0.35–0.5 s per update on the Docker cluster. `false` returns as soon as the update is stored (about 10 ms), which suits bulk loads with no reads in between. |
 | `SPARQL_JAVA_OPTS` | `-Xss6m -Xmx3g` (`ipc`), `-Xss6m -Xmx1g` (cluster) | SPARQL server JVM options |
 | `RAMA_WORKER_JAVA_OPTS` | `-Xmx2g` | Rama worker JVM options, applied when the module is first deployed |
 | `RAMA_TASKS`, `RAMA_THREADS` | `4`, `2` | Module parallelism, applied when the module is first deployed |
@@ -339,7 +341,9 @@ The indexer stamps the operations of a commit when it queues the commit, from a 
 
 Single-operation records appended directly to the depot are applied immediately and keep the tx-time their writer gave them (the indexer's time if they have none). They are not ordered against queued commits, nor against each other across depot partitions: between a directly appended add and a directly appended clear only those stamps decide, and an add that the indexer reads after the clear has finished stays. Use commit records when the order of a clear and an add matters.
 
-Clearing a graph (`CLEAR GRAPH`, `DROP GRAPH`, `clear()`, or a `:clear-context` depot record) is applied in bounded slices: the indexer registers the clear in `$$pending-clears` and deletes up to `clear-quads-per-microbatch` quads (default 1,000) per task per microbatch until the graph is empty. A small graph is still gone in the microbatch that carries its clear. A large one empties over several microbatches, during which readers see part of it; the `pending-clear-count` query topology returns 0 once every clear is fully applied. The bound exists because a microbatch that runs past Rama's phase timeout is retried from the start with the same data, so an unbounded clear of a large graph would block the indexer.
+Clearing a graph (`CLEAR GRAPH`, `DROP GRAPH`, `clear()`, or a `:clear-context` depot record) is applied in bounded slices: the indexer registers the clear in `$$pending-clears` and deletes up to `clear-quads-per-microbatch` quads (default 1,000) per task per microbatch until the graph is empty. A small graph is still gone in the microbatch that carries its clear. A large one empties over several microbatches, during which readers see part of it; the `pending-clear-count` query topology returns 0 once every clear is fully applied.
+
+A commit returns once its records are stored, before the indexer applies them. To wait until the change is visible, create the SAIL with `:sync-commits true` (`--sync-commits` on the server). On a real cluster this compares the depot partitions' end offsets with the indexers' processed offsets (`rama/microbatch-depot-info`), then waits until no commit or clear is queued; an in-process cluster uses Rama's test API. The commit is durable before the wait starts, so if the wait times out (after `:sync-timeout-ms`, default the query timeout) the commit still succeeds and a warning is logged. Because the wait covers everything appended before it and the queued work, on a busy store a commit also waits for other writers' commits. The bound exists because a microbatch that runs past Rama's phase timeout is retried from the start with the same data, so an unbounded clear of a large graph would block the indexer.
 
 ### Query Topologies
 

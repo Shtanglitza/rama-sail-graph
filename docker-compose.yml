@@ -76,6 +76,7 @@ services:
       SPARQL_ALLOW_UPDATES: ${SPARQL_ALLOW_UPDATES:-}   # default: on when a token is set
       SPARQL_AUTH_TOKEN: ${SPARQL_AUTH_TOKEN:-}
       SPARQL_CORS_ORIGIN: ${SPARQL_CORS_ORIGIN:-*}
+      SPARQL_SYNC_COMMITS: ${SPARQL_SYNC_COMMITS:-true}   # false: UPDATE returns before it is visible (faster bulk loads)
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:7200/health"]
       interval: 10s

@@ -14,17 +14,18 @@
 
 (defn start-ipc!
   "Start an in-process Rama cluster with the RDF storage module.
+   :sync-commits true makes SAIL commits (SPARQL UPDATE) return once visible.
    Returns a connection state map:
      {:ipc ipc, :depot depot, :repo repo, :conn conn}"
   ([] (start-ipc! {}))
-  ([{:keys [tasks threads] :or {tasks 4 threads 2}}]
+  ([{:keys [tasks threads sync-commits] :or {tasks 4 threads 2 sync-commits false}}]
    {:pre [(pos-int? tasks) (pos-int? threads)]}
    (let [ipc (rtest/create-ipc)]
      (try
        (rtest/launch-module! ipc RdfStorageModule {:tasks tasks :threads threads})
        (let [depot (rama/foreign-depot ipc module-name "*triple-depot")
              find-triples-qt (rama/foreign-query ipc module-name "find-triples")
-             rsail (sail/create-rama-sail ipc module-name)
+             rsail (sail/create-rama-sail ipc module-name {:sync-commits sync-commits})
              repo  (SailRepository. rsail)]
          (.init repo)
          (let [conn (.getConnection repo)]
@@ -36,10 +37,12 @@
 
 (defn start-cluster!
   "Connect to a pre-deployed Rama cluster.
+   :sync-commits true makes SAIL commits (SPARQL UPDATE) return once visible
+   (the :applied barrier, see rama-sail.sail.adapter/create-rama-sail).
    Returns a connection state map (same shape as start-ipc! minus :ipc):
      {:manager manager, :depot depot, :repo repo, :conn conn, ...}"
   ([] (start-cluster! {}))
-  ([{:keys [host port] :or {host "localhost" port 1973}}]
+  ([{:keys [host port sync-commits] :or {host "localhost" port 1973 sync-commits false}}]
    {:pre [(and (string? host) (not (clojure.string/blank? host)))
           (and (integer? port) (<= 1 port 65535))]}
    (let [manager (rama/open-cluster-manager {"conductor.host" host
@@ -47,7 +50,7 @@
      (try
        (let [depot (rama/foreign-depot manager module-name "*triple-depot")
              find-triples-qt (rama/foreign-query manager module-name "find-triples")
-             rsail (sail/create-rama-sail manager module-name)
+             rsail (sail/create-rama-sail manager module-name {:sync-commits sync-commits})
              repo  (SailRepository. rsail)]
          (.init repo)
          (let [conn (.getConnection repo)]

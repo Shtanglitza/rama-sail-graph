@@ -19,6 +19,7 @@
            "rama-sail.sail.property-path-test"
            "rama-sail.sail.random-query-parity-test"
            "rama-sail.sail.reified-triples-test"
+           "rama-sail.sail.sync-commits-test"
            "rama-sail.sail.triple-term-join-test"
            "rama-sail.server.sparql-test"}})
 
