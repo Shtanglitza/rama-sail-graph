@@ -504,23 +504,32 @@
           (dec-floor-zero *cur-pred-count :> *next-pred-count)
           (local-transform> [(keypath *p :count) (termval *next-pred-count)] $$predicate-stats)
 
+          ;; Occurrence counters never store 0: a counter that reaches 0 is
+          ;; removed (with its emptied parent map), so "absent" is the only
+          ;; zero state and the add path's first-occurrence check sees it.
           ;; Decrement distinct subjects only when last triple for (pred, subject) removed
           (local-select> [(keypath *p *s)] $$pred-subj-count :> *cur-subj-count)
           (dec-floor-zero *cur-subj-count :> *next-subj-count)
-          (local-transform> [(keypath *p *s) (termval *next-subj-count)] $$pred-subj-count)
           (<<if (= *cur-subj-count 1)
-                ;; Last occurrence - decrement distinct count AND cleanup the mapping
                 (local-transform> [(keypath *p :distinct-subjects) (nil->val 0) (term dec-floor-zero)] $$predicate-stats)
-                (local-transform> [(keypath *p *s) NONE>] $$pred-subj-count))
+                (else>))
+          (<<if (zero? *next-subj-count)
+                (local-transform> [(keypath *p *s) NONE>] $$pred-subj-count)
+                (local-transform> [(keypath *p) (if-path (pred empty?) NONE>)] $$pred-subj-count)
+                (else>)
+                (local-transform> [(keypath *p *s) (termval *next-subj-count)] $$pred-subj-count))
 
           ;; Decrement distinct objects only when last triple for (pred, object) removed
           (local-select> [(keypath *p *o)] $$pred-obj-count :> *cur-obj-count)
           (dec-floor-zero *cur-obj-count :> *next-obj-count)
-          (local-transform> [(keypath *p *o) (termval *next-obj-count)] $$pred-obj-count)
           (<<if (= *cur-obj-count 1)
-                ;; Last occurrence - decrement distinct count AND cleanup the mapping
                 (local-transform> [(keypath *p :distinct-objects) (nil->val 0) (term dec-floor-zero)] $$predicate-stats)
-                (local-transform> [(keypath *p *o) NONE>] $$pred-obj-count))
+                (else>))
+          (<<if (zero? *next-obj-count)
+                (local-transform> [(keypath *p *o) NONE>] $$pred-obj-count)
+                (local-transform> [(keypath *p) (if-path (pred empty?) NONE>)] $$pred-obj-count)
+                (else>)
+                (local-transform> [(keypath *p *o) (termval *next-obj-count)] $$pred-obj-count))
 
           (|global)
           (local-transform> [(keypath :total-triples) (nil->val 0) (term dec-floor-zero)] $$global-stats)
@@ -534,22 +543,30 @@
                 (|hash *o)
                 (local-select> [(keypath *o *s)] $$type-subject-count :> *cur-ts-count)
                 (dec-floor-zero *cur-ts-count :> *next-ts-count)
-                (local-transform> [(keypath *o *s) (termval *next-ts-count)] $$type-subject-count)
                 ;; Only remove from type view if this was the LAST occurrence
                 (<<if (= *cur-ts-count 1)
                       (local-transform> [(keypath *o) (set-elem *s) NONE>] $$type-subjects)
                       (local-transform> [(keypath *o) (if-path (pred empty?) NONE>)] $$type-subjects)
-                      (local-transform> [(keypath *o *s) NONE>] $$type-subject-count))
+                      (else>))
+                (<<if (zero? *next-ts-count)
+                      (local-transform> [(keypath *o *s) NONE>] $$type-subject-count)
+                      (local-transform> [(keypath *o) (if-path (pred empty?) NONE>)] $$type-subject-count)
+                      (else>)
+                      (local-transform> [(keypath *o *s) (termval *next-ts-count)] $$type-subject-count))
                 ;; Decrement subject->type occurrence count (symmetric)
                 (|hash *s)
                 (local-select> [(keypath *s *o)] $$subject-type-count :> *cur-st-count)
                 (dec-floor-zero *cur-st-count :> *next-st-count)
-                (local-transform> [(keypath *s *o) (termval *next-st-count)] $$subject-type-count)
                 ;; Only remove from subject-types view if this was the LAST occurrence
                 (<<if (= *cur-st-count 1)
                       (local-transform> [(keypath *s) (set-elem *o) NONE>] $$subject-types)
                       (local-transform> [(keypath *s) (if-path (pred empty?) NONE>)] $$subject-types)
-                      (local-transform> [(keypath *s *o) NONE>] $$subject-type-count))))))
+                      (else>))
+                (<<if (zero? *next-st-count)
+                      (local-transform> [(keypath *s *o) NONE>] $$subject-type-count)
+                      (local-transform> [(keypath *s) (if-path (pred empty?) NONE>)] $$subject-type-count)
+                      (else>)
+                      (local-transform> [(keypath *s *o) (termval *next-st-count)] $$subject-type-count))))))
 
 (deframaop apply-quad-op
   "Applies one quad operation (:add, :del or :clear-context), whether it came
@@ -626,14 +643,14 @@
            (local-select> [(keypath *p *s)] $$pred-subj-count :> *prev-subj-count)
            (inc-or-init *prev-subj-count :> *next-subj-count)
            (local-transform> [(keypath *p *s) (termval *next-subj-count)] $$pred-subj-count)
-           (<<if (nil? *prev-subj-count)
+           (<<if (nil-or-zero? *prev-subj-count)
                  (local-transform> [(keypath *p :distinct-subjects) (nil->val 0) (term inc)] $$predicate-stats))
 
            ;; Track distinct objects: increment only when first triple for (pred, object)
            (local-select> [(keypath *p *o)] $$pred-obj-count :> *prev-obj-count)
            (inc-or-init *prev-obj-count :> *next-obj-count)
            (local-transform> [(keypath *p *o) (termval *next-obj-count)] $$pred-obj-count)
-           (<<if (nil? *prev-obj-count)
+           (<<if (nil-or-zero? *prev-obj-count)
                  (local-transform> [(keypath *p :distinct-objects) (nil->val 0) (term inc)] $$predicate-stats))
 
            ;; Update global statistics (single global partition)
@@ -654,7 +671,7 @@
                  (inc-or-init *prev-ts-count :> *next-ts-count)
                  (local-transform> [(keypath *o *s) (termval *next-ts-count)] $$type-subject-count)
                  ;; Only add to type view if this is the FIRST occurrence
-                 (<<if (nil? *prev-ts-count)
+                 (<<if (nil-or-zero? *prev-ts-count)
                        (local-transform> [(keypath *o) NIL->SET NONE-ELEM (termval *s)] $$type-subjects))
                  ;; Track subject->type occurrence count (symmetric)
                  (|hash *s)
@@ -662,7 +679,7 @@
                  (inc-or-init *prev-st-count :> *next-st-count)
                  (local-transform> [(keypath *s *o) (termval *next-st-count)] $$subject-type-count)
                  ;; Only add to subject-types view if this is the FIRST occurrence
-                 (<<if (nil? *prev-st-count)
+                 (<<if (nil-or-zero? *prev-st-count)
                        (local-transform> [(keypath *s) NIL->SET NONE-ELEM (termval *o)] $$subject-types))))
 
      (case> (= *op :del))

@@ -228,6 +228,14 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     IRIs and custom datatypes are a type error), as in SPARQL, RDF4J and Jena.
 
 ### Fixed
+- **Deleting the last triple no longer leaves empty counter maps behind.** The indexer's occurrence
+  counters (per predicate and subject, per predicate and object, per type and subject, per subject
+  and type) removed a counter that reached 0 but kept its now-empty parent map, so every predicate,
+  type or typed subject that lost all its triples left an entry behind for good. Those maps are
+  pruned now. A counter is also never stored as 0 any more, and an add treats a stored 0 like a
+  missing counter, so a 0 left by earlier data can no longer stop a re-added triple from counting
+  as a distinct subject or object, or from reappearing in the type views. Module-side change:
+  redeploy the module.
 - **Dropped depot records and unhandled plan operators now reach the worker log.** The module logged
   them as warnings, but Rama's `log4j2.properties` shows only errors from loggers outside Rama's own
   (`rootLogger.level=error`), so on a cluster they were never logged: a malformed record (for
