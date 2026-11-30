@@ -24,12 +24,13 @@ The following are in scope for security reports:
 
 The SPARQL HTTP endpoint (`rama-sail.server.sparql`) is designed for **internal/trusted network** use:
 
-- No built-in authentication or authorization
-- CORS allows all origins by default
-- No request body size limits
-- No rate limiting
+- It listens on `127.0.0.1` unless `--bind` names another address
+- It is read-only unless started with `--allow-updates`; writes can then require a single shared Bearer token (`--auth-token`). There are no users or per-graph permissions
+- CORS allows all origins by default (`--cors-origin` restricts it)
+- `/sparql` and JSON-LD request bodies are capped (`--max-body`, 10 MB) and requests run at most 32 at once (`--max-concurrent`), but there is no per-client rate limiting and no TLS
+- A JSON-LD upload may name a remote `@context`. The server fetches it only if it is on RDF4J's list of well-known contexts (schema.org, W3C vocabularies and similar), so a write can cause an outbound HTTPS request to those hosts. Other URLs and `file:` paths are refused
 
-These are documented design choices for the current version. If you deploy this endpoint on untrusted networks, you should add a reverse proxy with authentication, rate limiting, and request size restrictions.
+These are documented design choices for the current version. If you deploy this endpoint on untrusted networks, put it behind a reverse proxy with TLS, authentication and rate limiting.
 
 ## Supported Versions
 

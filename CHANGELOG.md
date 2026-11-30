@@ -29,6 +29,13 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   response timing reveals nothing about a guessed token.
 
 ### Added
+- **JSON-LD.** CONSTRUCT/DESCRIBE results and Graph Store GET answer `application/ld+json` when the
+  `Accept` header asks for it (Turtle stays the default), Graph Store PUT/POST take JSON-LD bodies,
+  and `bulk/load-file!` reads `.jsonld` files (new dependency `rdf4j-rio-jsonld`). A JSON-LD body
+  counts against `--max-body`, since the parser reads it whole; one that puts triples in a named
+  graph of its own is a `400`, since the request names the graph. Remote `@context` URLs load only
+  from RDF4J's list of well-known contexts. JSON-LD lowercases language tags, and a triple term is
+  `406` as JSON-LD (JSON-LD has no syntax for one).
 - **Writes report whether they are visible yet: `X-Rama-Visible`.** A SPARQL UPDATE with
   `--sync-commits` and every Graph Store write answer `X-Rama-Visible: true` once queries can see
   the change. When that wait times out the write still succeeds (it is stored and will apply), with

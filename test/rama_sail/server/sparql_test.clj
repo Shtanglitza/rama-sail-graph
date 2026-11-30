@@ -438,6 +438,8 @@
         (is (contains? lines "<http://ex.org/a> <http://ex.org/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> ."))
         (is (contains? lines "<http://ex.org/b> <http://ex.org/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> ."))
         (is (some #(str/includes? % "<<( <http://ex.org/a> <http://ex.org/p>") lines))))
+    (testing "JSON-LD has no triple terms: 406"
+      (is (= 406 (:status (gsp app :get (graph-param g) :accept "application/ld+json")))))
     (testing "GET negotiates the format; Turtle by default"
       (is (str/starts-with? (get-in (gsp app :get (graph-param g)) [:headers "Content-Type"]) "text/turtle"))
       (is (str/starts-with? (get-in (gsp app :get (graph-param g) :accept "application/rdf+xml")
@@ -508,3 +510,47 @@
       (let [resp (with-redefs [bulk/await-applied! (fn [& _] (throw (ex-info "boom" {})))]
                    (put! (unique-graph)))]
         (is (= 500 (:status resp)))))))
+
+(deftest test-gsp-json-ld
+  (let [app (gsp-app) g (unique-graph) base (str/replace g #"[^/]*$" "")
+        put-ld (fn [target body] (gsp app :put target :content-type "application/ld+json" :body body))]
+    (testing "PUT a JSON-LD body: inline @context, relative IRIs resolve against the graph IRI"
+      (is (= 201 (:status (put-ld (graph-param g)
+                                  (str "{\"@context\": {\"ex\": \"http://ex.org/\", \"name\": \"ex:name\"},"
+                                       " \"@id\": \"item\", \"name\": [\"one\", {\"@value\": \"hi\", \"@language\": \"en-GB\"}],"
+                                       " \"ex:n\": 1}")))))
+      (is (= #{(str "<" base "item> <http://ex.org/name> \"one\" .")
+               ;; JSON-LD lowercases language tags (README)
+               (str "<" base "item> <http://ex.org/name> \"hi\"@en-gb .")
+               (str "<" base "item> <http://ex.org/n> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .")}
+             (graph-lines app (graph-param g)))))
+    (testing "GET as JSON-LD, PUT it into another graph: the same triples"
+      (let [resp (gsp app :get (graph-param g) :accept "application/ld+json")
+            g2 (unique-graph)]
+        (is (= 200 (:status resp)))
+        (is (str/starts-with? (get-in resp [:headers "Content-Type"]) "application/ld+json"))
+        (is (= 201 (:status (put-ld (graph-param g2) (:body resp)))))
+        (is (= (graph-lines app (graph-param g)) (graph-lines app (graph-param g2))))))
+    (testing "the same blank node in two POSTs is two blank nodes"
+      (let [g3 (unique-graph)
+            body "{\"http://ex.org/q\": {\"http://ex.org/r\": \"bn\"}}"]
+        (is (= 201 (:status (gsp app :post (graph-param g3) :content-type "application/ld+json" :body body))))
+        (is (= 204 (:status (gsp app :post (graph-param g3) :content-type "application/ld+json" :body body))))
+        (is (= 2 (select-count g3 "?s <http://ex.org/q> ?b . ?b <http://ex.org/r> \"bn\"")))))
+    (testing "a body that is 400 leaves the graph as it was"
+      (doseq [[body says] [;; the request names the graph; the body may not name another
+                           ["{\"@id\": \"http://ex.org/other\", \"@graph\": [{\"@id\": \"http://ex.org/a\", \"http://ex.org/p\": \"x\"}]}"
+                            "named graph http://ex.org/other"]
+                           ;; valid JSON, not JSON-LD: the reason comes from the parser's cause
+                           ["{\"@context\": 42, \"@id\": \"http://ex.org/a\"}" "INVALID_LOCAL_CONTEXT"]
+                           ["not json" "LOADING_DOCUMENT_FAILED"]
+                           ;; a remote @context not on RDF4J's list is refused without fetching it
+                           ["{\"@context\": \"http://127.0.0.1:1/ctx\", \"@id\": \"http://ex.org/a\"}" "not whitelisted"]]]
+        (let [resp (put-ld (graph-param g) body)]
+          (is (= 400 (:status resp)) says)
+          (is (str/includes? (:body resp) says) (:body resp))))
+      (is (= 3 (count (graph-lines app (graph-param g))))))
+    (testing "POST of a body with a named graph is 400 too"
+      (is (= 400 (:status (gsp app :post (graph-param g) :content-type "application/ld+json"
+                               :body "{\"@id\": \"http://ex.org/other\", \"@graph\": [{\"@id\": \"http://ex.org/a\", \"http://ex.org/p\": \"x\"}]}"))))
+      (is (= 3 (count (graph-lines app (graph-param g))))))))

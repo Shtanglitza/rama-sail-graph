@@ -71,6 +71,18 @@
                  ;; N-Triples come with rdf4j-rio-turtle)
                  [org.eclipse.rdf4j/rdf4j-rio-nquads "6.1.0"
                   :exclusions [org.slf4j/slf4j-api ch.qos.logback/logback-classic org.slf4j/slf4j-simple]]
+                 ;; JSON-LD for CONSTRUCT/DESCRIBE results, Graph Store bodies and
+                 ;; bulk/load-file! (.jsonld)
+                 ;; Jackson, Guava and HttpClient are left to Rama's own (provided) jars,
+                 ;; which come first on the server's classpath anyway, and the
+                 ;; JSON-P implementation is named once (it comes twice, plain and as a
+                 ;; `module` jar with the same classes).
+                 [org.eclipse.rdf4j/rdf4j-rio-jsonld "6.1.0"
+                  :exclusions [org.slf4j/slf4j-api ch.qos.logback/logback-classic org.slf4j/slf4j-simple
+                               com.fasterxml.jackson.core/jackson-core com.google.guava/guava
+                               org.apache.httpcomponents/httpclient org.apache.httpcomponents/httpclient-cache
+                               org.glassfish/jakarta.json]]
+                 [org.glassfish/jakarta.json "2.0.1"]
                  ;; Ring utilities for request parsing
                  [ring/ring-core "1.15.5"]]
   :plugins [[lein-codox "0.10.8"]]
@@ -104,6 +116,7 @@
                                               "rama-sail.metrics-test"
                                               "rama-sail.server.connection-test"
                                               "rama-sail.server.limits-test"
+                                              "rama-sail.server.formats-test"
                                               "rama-sail.ci-gate-test"}
                                             (str (:ns m))))
                    ;; :integration is both halves of `integration-namespaces`; CI runs the

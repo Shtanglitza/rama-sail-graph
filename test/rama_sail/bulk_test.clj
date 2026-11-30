@@ -70,6 +70,20 @@
           (is (some? bnode))
           (is (some #(= bnode (first %)) quads)))))))
 
+(deftest test-load-json-ld-file
+  (let [f (doto (File/createTempFile "bulk-test" ".jsonld") (.deleteOnExit))
+        g (str "<http://ex/bulk-jsonld-g-" (System/nanoTime) ">")
+        named (str "<http://ex/bulk-jsonld-named-" (System/nanoTime) ">")]
+    (spit f (str "{\"@context\": {\"ex\": \"http://ex/f/\"},"
+                 " \"@graph\": [{\"@id\": \"ex:s1\", \"ex:name\": \"Alice\"},"
+                 "              {\"@id\": " (pr-str (subs named 1 (dec (count named))))
+                 ", \"@graph\": [{\"@id\": \"ex:s2\", \"ex:name\": \"Bob\"}]}]}"))
+    (let [stats (bulk/load-file! *ipc* module-name f :context g)]
+      (is (= 2 (:count stats)) "the format comes from the .jsonld file name")
+      (testing "a triple without a graph goes to :context, a named graph's to that graph"
+        (is (= #{["<http://ex/f/s1>" "<http://ex/f/name>" (lit "Alice") g]} (graph-quads g)))
+        (is (= #{["<http://ex/f/s2>" "<http://ex/f/name>" (lit "Bob") named]} (graph-quads named)))))))
+
 (deftest test-concurrent-loads-share-sync-rounds
   (testing "Concurrent callers of await-applied! each see their own data, and share the sync rounds"
     (let [n 6

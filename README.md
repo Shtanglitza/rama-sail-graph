@@ -20,6 +20,7 @@ rama-sail-graph integrates the [Rama](https://redplanetlabs.com/rama) distribute
 - **Physical Deletes**: Idempotent add/delete with physical index removal
 - **SPARQL HTTP Endpoint**: W3C SPARQL Protocol compatible, works with tools like gdotv
 - **Graph Store Protocol**: SPARQL 1.1 Graph Store HTTP Protocol at `/data` — GET, PUT, POST and DELETE a whole graph; uploads stream through the bulk loader
+- **JSON-LD**: CONSTRUCT/DESCRIBE results, Graph Store reads and writes, and `bulk/load-file!` (`.jsonld`), next to Turtle, N-Triples and RDF/XML
 - **Observability**: Prometheus metrics (`/metrics`), health checks (`/health`), query latency histograms, connection tracking
 - **Namespace Management**: Full prefix/IRI namespace support
 
@@ -127,13 +128,13 @@ Server flags:
 | `--cors-origin <o>` | `*` | Value for `Access-Control-Allow-Origin`; set a specific origin when updates are enabled. |
 | `--sync-commits` | off | SPARQL UPDATE returns only once the change is visible to queries (read-your-own-writes), on an in-process cluster and on a real one. Without it an update returns as soon as it is stored and becomes visible a microbatch later (about 0.5 s on the Docker cluster). Graph Store writes always wait. See `X-Rama-Visible` below. |
 | `--bind <addr>` | `127.0.0.1` | Address the HTTP server listens on. The default accepts connections from this machine only; `0.0.0.0` listens on every interface (the Docker image does this inside the container). |
-| `--max-body <bytes>` | `10485760` (10 MB) | Largest `/sparql` request body; a larger one is `413`. `0` = no limit. Graph Store bodies stream into the bulk loader and are not limited. |
+| `--max-body <bytes>` | `10485760` (10 MB) | Largest `/sparql` request body, and largest JSON-LD body anywhere (the JSON-LD parser reads a document whole); a larger one is `413`. `0` = no limit. Other Graph Store bodies stream into the bulk loader and are not limited. |
 | `--max-concurrent <n>` | `32` | `/sparql` and Graph Store requests running at once. A request that finds no free slot within 1 s gets `503` with `Retry-After: 1`. `/health` and `/metrics` are never limited. `0` = no limit. |
 | `--host <h>`, `--rama-port <p>` | `localhost`, `1973` | The Rama conductor, in `--mode cluster`. |
 
 **`X-Rama-Visible`.** A write that waits until queries can see it (SPARQL UPDATE with `--sync-commits`, every Graph Store write) answers with `X-Rama-Visible: true`. If that wait times out (after the query timeout, 60 s, for an update; after an hour for a Graph Store write), the write still succeeds, because it is stored and will be applied, but the header is `false`: a query sent now may not see it yet. Without `--sync-commits` an update has no header. Applications that embed the SAIL read the same flag with `rama-sail.sail.adapter/commit-visible?` on their connection.
 
-> **Note:** The endpoint is **read-only by default** — a form-encoded POST is a CORS "simple request", so leaving UPDATE open would let any web page issue `DELETE WHERE { ?s ?p ?o }`. Enable writes explicitly with `--allow-updates`, and gate them with `--auth-token` and a non-wildcard `--cors-origin`. It listens on `127.0.0.1` unless `--bind` says otherwise, caps `/sparql` bodies (`--max-body`) and concurrent requests (`--max-concurrent`), and compares the token in constant time. It still provides no per-client rate limiting or transport security (TLS); front it with a reverse proxy for internet-facing deployments.
+> **Note:** The endpoint is **read-only by default** — a form-encoded POST is a CORS "simple request", so leaving UPDATE open would let any web page issue `DELETE WHERE { ?s ?p ?o }`. Enable writes explicitly with `--allow-updates`, and gate them with `--auth-token` and a non-wildcard `--cors-origin`. It listens on `127.0.0.1` unless `--bind` says otherwise, caps `/sparql` and JSON-LD bodies (`--max-body`) and concurrent requests (`--max-concurrent`), and compares the token in constant time. It still provides no per-client rate limiting or transport security (TLS); front it with a reverse proxy for internet-facing deployments.
 
 #### Graph Store Protocol
 
@@ -152,7 +153,8 @@ curl -X DELETE -H "Authorization: Bearer s3cret" "http://localhost:7200/data?gra
 ```
 
 - Writes are gated like SPARQL UPDATE (`--allow-updates`, `--auth-token`) and return once the indexer has applied them, so a query sent after the response sees the change. The response says so with `X-Rama-Visible: true`; `false` means the wait timed out and the write will apply later.
-- A body is Turtle, N-Triples or RDF/XML; anything else, `text/plain` included, is `415`. Quad formats (TriG, N-Quads) are rejected because the request already names the graph. Relative IRIs resolve against the graph IRI; for `?default`, against the request URL, so they depend on the host name the client used.
+- A body is Turtle, N-Triples, RDF/XML or JSON-LD; anything else, `text/plain` included, is `415`. Quad formats (TriG, N-Quads) are rejected because the request already names the graph, and so is a JSON-LD body that puts triples in a named graph of its own (`400`). Relative IRIs resolve against the graph IRI; for `?default`, against the request URL, so they depend on the host name the client used.
+- GET answers in the format the `Accept` header asks for: Turtle by default, or N-Triples, RDF/XML or JSON-LD (`application/ld+json`). CONSTRUCT and DESCRIBE on `/sparql` negotiate the same way.
 - POST streams the body into the [bulk loader](#bulk-loading). If the body stops parsing partway, the response is `400` and the 5,000-triple chunks appended before the error stay; the message says how many triples that was.
 - PUT spools the body to a temp file and parses it before touching the graph, so a malformed body changes nothing. The graph is then cleared and loaded: readers see the old graph, then an empty one filling up. PUT is not atomic.
 - A named graph with no triples does not exist: GET and DELETE of it are `404`. The default graph always exists. POST to `/data` with no graph (a new graph with a server-chosen IRI) is not supported.
@@ -254,7 +256,8 @@ For loading a file, use `rama-sail.bulk` instead of a SAIL transaction. A transa
 ```clojure
 (require '[rama-sail.bulk :as bulk])
 
-;; N-Triples, Turtle, TriG or RDF/XML, by file extension. Returns when everything is queryable.
+;; N-Triples, Turtle, TriG, N-Quads, RDF/XML or JSON-LD, by file extension. Returns when
+;; everything is queryable.
 (bulk/load-file! cluster module-name "data.nt")
 ;; => {:count 1005547, :time-ms ..., :triples-per-sec ..., :total-time-ms ...}
 
@@ -746,7 +749,12 @@ The following optimizations are applied automatically during query planning:
 - **Language tags match case-sensitively in graph patterns**: a pattern with `"abc"@EN` does not find a stored `"abc"@en` (RDF treats the two as the same literal). Filters with `=` and `LANGMATCHES` compare tags case-insensitively. The bulk loader stores tags as written
 - **`ORDER BY ... LIMIT` and `DISTINCT ... LIMIT`**: Over a large intermediate result these compute every row before the limit applies; there is no distributed top-N yet
 - **Query timeout**: Cancellation is best-effort; Rama cluster queries may continue after client timeout
-- **SPARQL endpoint**: Read-only by default; SPARQL UPDATE must be enabled explicitly and can require a Bearer token. There is no TLS, rate limiting or request size limit, and results are buffered in memory, so put it behind a reverse proxy outside development
+- **SPARQL endpoint**: Read-only by default; SPARQL UPDATE must be enabled explicitly and can require a Bearer token. There is no TLS or per-client rate limiting, and results are buffered in memory, so put it behind a reverse proxy outside development
+- **JSON-LD**:
+  - **Language tags are lowercased** when JSON-LD is read or written (`"hi"@en-GB` becomes `"hi"@en-gb`), so with the case-sensitive patterns above, write the tag in lowercase in a query over JSON-LD data.
+  - **No triple terms**: JSON-LD has no syntax for them, so a result or graph that holds one is `406` as JSON-LD; ask for Turtle or N-Triples.
+  - **Remote contexts**: a remote `@context` loads only if it is on RDF4J's list of well-known contexts (schema.org, W3C vocabularies, FOAF, ActivityStreams). It is then fetched over the network once and cached. Any other URL, and any `file:` path, is a `400`; put the context inline instead. RDF4J's `JSONLDSettings` (`WHITELIST`, `SECURE_MODE`) document the list, which can also be set with system properties.
+  - **Whole documents**: the parser reads a document whole, which is why `--max-body` applies to JSON-LD Graph Store bodies; `bulk/load-file!` reads a `.jsonld` file whole too.
 - **Graph Store GET** reads the whole graph in one query, within the query timeout (60 s by default), and buffers it in memory: it suits graphs of modest size, not exporting a large store. A write waits for the indexer, about two microbatches, before it responds
 
 ## License
