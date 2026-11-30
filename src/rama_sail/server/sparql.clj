@@ -9,18 +9,23 @@
      lein run -m rama-sail.server.sparql -- --port 7200 --mode ipc
 
      ;; Cluster mode (production)
-     lein run -m rama-sail.server.sparql -- --port 7200 --mode cluster --host localhost --rama-port 1973"
+     lein run -m rama-sail.server.sparql -- --port 7200 --mode cluster --host localhost --rama-port 1973
+
+   The server listens on 127.0.0.1 unless `--bind` names another address."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [rama-sail.bulk :as bulk]
             [rama-sail.metrics :as metrics]
+            [rama-sail.sail.adapter :as rsail]
             [rama-sail.sail.serialization :as ser]
             [rama-sail.server.connection :as conn]
             [ring.adapter.jetty :as jetty]
             [ring.middleware.params :refer [wrap-params]])
-  (:import [java.io ByteArrayOutputStream File InputStream]
-           [java.util.concurrent ConcurrentHashMap]
+  (:import [java.io ByteArrayInputStream ByteArrayOutputStream File InputStream]
+           [java.nio.charset StandardCharsets]
+           [java.security MessageDigest]
+           [java.util.concurrent ConcurrentHashMap Semaphore TimeUnit]
            [java.util.function Function]
            [org.eclipse.rdf4j.common.net ParsedIRI]
            [org.eclipse.rdf4j.model IRI Resource Statement Value]
@@ -232,13 +237,25 @@
      :headers {"Content-Type" (str (format->content-type fmt) ";charset=utf-8")}
      :body (.toByteArray baos)}))
 
+(defn- with-visible-header
+  "Add `X-Rama-Visible: true|false` (was the write confirmed visible to queries
+   when the response was sent) when `visible?` is a boolean, i.e. the server
+   waited for the write to apply."
+  [response visible?]
+  (cond-> response
+    (boolean? visible?) (assoc-in [:headers "X-Rama-Visible"] (str visible?))))
+
 (defn- execute-update
-  "Execute a SPARQL Update operation."
-  [^Update update]
+  "Execute a SPARQL Update operation (an autocommit on `conn`). With
+   `--sync-commits`, the response carries X-Rama-Visible: false when the commit
+   barrier timed out: the update is durable and will be applied, but a query
+   sent now may not see it yet."
+  [conn ^Update update]
   (.execute update)
-  {:status 200
-   :headers {"Content-Type" "text/plain;charset=utf-8"}
-   :body "Update successful"})
+  (with-visible-header {:status 200
+                        :headers {"Content-Type" "text/plain;charset=utf-8"}
+                        :body "Update successful"}
+    (rsail/commit-visible? conn)))
 
 ;; ---------------------------------------------------------------------------
 ;; Ring Handlers
@@ -252,10 +269,25 @@
   {:allow-updates false   ; SPARQL Update and Graph Store writes rejected with 403 unless true
    :auth-token    nil     ; when set, updates require `Authorization: Bearer <token>`
    :cors-origin   "*"     ; Access-Control-Allow-Origin value
+   :bind          "127.0.0.1" ; address the HTTP server listens on (start-sparql-server!)
+   :max-body      (* 10 1024 1024) ; largest /sparql request body in bytes (413 above); nil or 0: no limit
+   :max-concurrent 32     ; /sparql and /data requests running at once (503 above); nil or 0: no limit
    ;; Graph Store writes (PUT/POST) load through rama-sail.bulk, which needs the
    ;; cluster (IPC or cluster manager) and module name; without them they are 501.
    :cluster       nil
    :module-name   nil})
+
+(defn- sha-256 ^bytes [^String s]
+  (.digest (MessageDigest/getInstance "SHA-256") (.getBytes s StandardCharsets/UTF_8)))
+
+(defn- bearer-matches?
+  "Whether the Authorization header is `Bearer <token>`, in constant time: it
+   compares SHA-256 digests with MessageDigest/isEqual, so the time taken tells
+   nothing about how much of the token, or of its length, a guess got right."
+  [authorization token]
+  (boolean (and authorization
+                (MessageDigest/isEqual (sha-256 authorization)
+                                       (sha-256 (str "Bearer " token))))))
 
 (defn- authorized-update?
   "An update is authorized only when updates are enabled and, if an auth token
@@ -265,8 +297,7 @@
   [request {:keys [allow-updates auth-token]}]
   (and allow-updates
        (or (nil? auth-token)
-           (= (get-in request [:headers "authorization"])
-              (str "Bearer " auth-token)))))
+           (bearer-matches? (get-in request [:headers "authorization"]) auth-token))))
 
 (defn make-sparql-handler
   "Create the SPARQL Protocol Ring handler.
@@ -303,7 +334,7 @@
                (if (update-request? request)
                  ;; SPARQL Update (authorized above)
                  (let [update (.prepareUpdate conn QueryLanguage/SPARQL query-str)]
-                   (execute-update update))
+                   (execute-update conn update))
                  ;; SPARQL Query — detect type by preparing it
                  (let [query (.prepareQuery conn QueryLanguage/SPARQL query-str)]
                    (cond
@@ -458,6 +489,20 @@
          :headers {"Content-Type" (str (format->content-type fmt) ";charset=utf-8")}
          :body (.toByteArray baos)}))))
 
+(defn- await-visible!
+  "Wait until the indexer has applied the write: true, or false when the wait
+   timed out (the write is durable and will be applied; the response says so
+   with X-Rama-Visible: false). Any other failure is thrown."
+  [cluster module-name]
+  (try
+    (bulk/await-applied! cluster module-name)
+    true
+    (catch clojure.lang.ExceptionInfo e
+      (if (::bulk/timeout (ex-data e))
+        (do (log/warn "Graph Store write appended, but not yet applied:" (.getMessage e))
+            false)
+        (throw e)))))
+
 (defn- graph-store-delete [^SailRepository repo {:keys [cluster module-name]} target]
   (with-open [rc (.getConnection repo)]
     (if-not (graph-exists? rc target)
@@ -465,8 +510,8 @@
       (do
         ;; A clear outside a transaction is its own commit (one :commit record).
         (.clear rc (contexts-array (:ctx target)))
-        (bulk/await-applied! cluster module-name)
-        {:status 204 :headers {}}))))
+        (with-visible-header {:status 204 :headers {}}
+          (await-visible! cluster module-name))))))
 
 (defn- graph-store-post
   "Add the body's triples to the graph, streaming: the body is never held in
@@ -478,14 +523,15 @@
     (try
       (with-open [^InputStream in (or (:body request) (java.io.ByteArrayInputStream. (byte-array 0)))]
         (load-into-graph! ldr in fmt (request-base-iri request target) (:ctx-str target)))
-      (let [{:keys [count]} (bulk/finish! ldr)]
-        (bulk/await-applied! cluster module-name)
+      (let [{:keys [count]} (bulk/finish! ldr)
+            visible? (await-visible! cluster module-name)]
         (log/info "Graph Store POST" (or (:iri target) "default graph") ":" count "triples")
-        {:status (if (and (not existed?) (pos? count)) 201 204) :headers {}})
+        (with-visible-header {:status (if (and (not existed?) (pos? count)) 201 204) :headers {}}
+          visible?))
       (catch RDFParseException e
         (let [appended @(:count ldr)]
-          (when (pos? appended) (bulk/await-applied! cluster module-name))
-          (parse-error-response fmt e appended))))))
+          (with-visible-header (parse-error-response fmt e appended)
+            (when (pos? appended) (await-visible! cluster module-name))))))))
 
 (defn- graph-store-put
   "Replace the graph with the body's triples. The body is spooled to a temp file
@@ -509,10 +555,11 @@
               ldr (bulk/loader cluster module-name)
               _ (with-open [in (io/input-stream tmp)]
                   (load-into-graph! ldr in fmt base (:ctx-str target)))
-              {:keys [count]} (bulk/finish! ldr)]
-          (bulk/await-applied! cluster module-name)
+              {:keys [count]} (bulk/finish! ldr)
+              visible? (await-visible! cluster module-name)]
           (log/info "Graph Store PUT" (or (:iri target) "default graph") ":" count "triples")
-          {:status (if (and (not existed?) (pos? count)) 201 204) :headers {}}))
+          (with-visible-header {:status (if (and (not existed?) (pos? count)) 201 204) :headers {}}
+            visible?)))
       (finally
         (.delete tmp)))))
 
@@ -541,8 +588,10 @@
    A body is Turtle, N-Triples or RDF/XML (415 otherwise). Writes are gated like
    SPARQL Update (`:allow-updates`, `:auth-token`), go through rama-sail.bulk,
    and return once the indexer has applied them, so a query sent after the
-   response sees the change. Writes to one graph are serialized within this
-   server; they are not ordered against other writers' commits to it."
+   response sees the change; if that wait times out (after an hour) the write
+   still succeeds, with X-Rama-Visible: false. Writes to one graph are
+   serialized within this server; they are not ordered against other writers'
+   commits to it."
   ([^SailRepository repo] (make-graph-store-handler repo default-server-options))
   ([^SailRepository repo options]
    (let [opts (merge default-server-options options)
@@ -605,7 +654,9 @@
   ([handler cors-origin]
    (let [cors-headers {"Access-Control-Allow-Origin"  cors-origin
                        "Access-Control-Allow-Methods" "GET, HEAD, POST, PUT, DELETE, OPTIONS"
-                       "Access-Control-Allow-Headers" "Content-Type, Accept, Authorization"}]
+                       "Access-Control-Allow-Headers" "Content-Type, Accept, Authorization"
+                       ;; let browser clients read the write-visibility and back-off headers
+                       "Access-Control-Expose-Headers" "X-Rama-Visible, Retry-After"}]
      (fn [request]
        (if (= (:request-method request) :options)
          ;; Preflight
@@ -613,6 +664,52 @@
           :headers (assoc cors-headers "Access-Control-Max-Age" "86400")}
          ;; Normal request
          (update (handler request) :headers merge cors-headers))))))
+
+(defn wrap-max-body
+  "Answer 413 when a /sparql request body is larger than `max-bytes` (nil or 0:
+   no limit): at once when Content-Length says so, else after reading
+   max-bytes + 1 bytes. The body is read here and handed on in memory; /sparql
+   reads it whole anyway. /data streams its bodies and is not limited."
+  [handler max-bytes]
+  (if-not (and max-bytes (pos? max-bytes))
+    handler
+    (let [too-large (text-response 413 (str "Request body larger than " max-bytes
+                                            " bytes (the server's --max-body)."))]
+      (fn [request]
+        (if-not (and (= "/sparql" (:uri request)) (:body request))
+          (handler request)
+          (let [declared (some-> (get-in request [:headers "content-length"]) str/trim parse-long)]
+            (if (and declared (> declared max-bytes))
+              too-large
+              (let [buf (.readNBytes ^InputStream (:body request) (int (inc max-bytes)))]
+                (if (> (alength buf) max-bytes)
+                  too-large
+                  (handler (assoc request :body (ByteArrayInputStream. buf))))))))))))
+
+(def ^:private limited-uris #{"/sparql" "/data" "/rdf-graphs/service"})
+
+(defn wrap-concurrency-limit
+  "Run at most `max-concurrent` /sparql and Graph Store requests at once (nil or
+   0: no limit). A request that finds no free slot within `wait-ms` (default
+   1 s) gets 503 with Retry-After. /health, /metrics and / are never limited."
+  ([handler max-concurrent] (wrap-concurrency-limit handler max-concurrent 1000))
+  ([handler max-concurrent wait-ms]
+   (if-not (and max-concurrent (pos? max-concurrent))
+     handler
+     (let [slots (Semaphore. (int max-concurrent) true)]
+       (fn [request]
+         (cond
+           (not (limited-uris (:uri request)))
+           (handler request)
+
+           (.tryAcquire slots (long wait-ms) TimeUnit/MILLISECONDS)
+           (try (handler request) (finally (.release slots)))
+
+           :else
+           (do (log/warn "Busy: more than" max-concurrent "requests running; answering 503")
+               (assoc-in (text-response 503 (str "Server busy: " max-concurrent
+                                                 " requests are already running. Retry shortly."))
+                         [:headers "Retry-After"] "1"))))))))
 
 (defn wrap-request-logging
   "Log incoming SPARQL requests."
@@ -631,8 +728,9 @@
 
 (defn build-app
   "Build the full Ring application with middleware.
-   `options` (see `default-server-options`) controls update authorization and
-   the CORS origin; defaults to a read-only, wildcard-CORS posture."
+   `options` (see `default-server-options`) controls update authorization, the
+   CORS origin, the /sparql body limit and the concurrency limit; defaults to a
+   read-only, wildcard-CORS posture."
   ([^SailRepository repo] (build-app repo default-server-options))
   ([^SailRepository repo options]
    (let [opts (merge default-server-options options)
@@ -662,19 +760,24 @@
               :headers {"Content-Type" "text/plain;charset=utf-8"}
               :body "Not found. SPARQL endpoint is at /sparql"}))
          wrap-params
+         (wrap-max-body (:max-body opts))
+         ;; outside the body limit: at most max-concurrent bodies are buffered
+         (wrap-concurrency-limit (:max-concurrent opts))
          (wrap-cors (:cors-origin opts))
          wrap-request-logging))))
 
 (defn start-sparql-server!
   "Start the SPARQL Protocol HTTP server.
    Takes a SailRepository, port number, and optional server-options map
-   (see `default-server-options`).
+   (see `default-server-options`). Listens on `:bind` (default 127.0.0.1, this
+   machine only; \"0.0.0.0\" for every interface).
    Returns the Jetty server instance."
   ([^SailRepository repo port] (start-sparql-server! repo port default-server-options))
   ([^SailRepository repo port options]
-   (let [app (build-app repo options)]
-     (log/info (str "Starting SPARQL endpoint on port " port "..."))
-     (jetty/run-jetty app {:port port :join? false}))))
+   (let [opts (merge default-server-options options)
+         app (build-app repo opts)]
+     (log/info (str "Starting SPARQL endpoint on " (:bind opts) ":" port "..."))
+     (jetty/run-jetty app {:host (:bind opts) :port port :join? false}))))
 
 (defn stop-sparql-server!
   "Stop the Jetty server."
@@ -696,12 +799,16 @@
 (defn- parse-args
   "Parse CLI arguments into a config map.
    Value flags consume the next arg; `--allow-updates` and `--sync-commits`
-   are boolean flags."
+   are boolean flags. `--host` is the Rama conductor (cluster mode); `--bind` is
+   the address the HTTP server listens on."
   [args]
   (loop [args (seq args)
          config {:mode "ipc" :port 7200 :rama-port 1973
                  :allow-updates false :sync-commits false
-                 :auth-token nil :cors-origin "*"}]
+                 :auth-token nil :cors-origin "*"
+                 :bind (:bind default-server-options)
+                 :max-body (:max-body default-server-options)
+                 :max-concurrent (:max-concurrent default-server-options)}]
     (if-not args
       config
       (let [[flag val & more] args]
@@ -714,6 +821,9 @@
           "--sync-commits"  (recur (next args) (assoc config :sync-commits true))
           "--auth-token"    (recur more (assoc config :auth-token val))
           "--cors-origin"   (recur more (assoc config :cors-origin val))
+          "--bind"          (recur more (assoc config :bind val))
+          "--max-body"      (recur more (assoc config :max-body (parse-long-arg flag val)))
+          "--max-concurrent" (recur more (assoc config :max-concurrent (parse-long-arg flag val)))
           ;; skip unknown flags (advance by one)
           (recur (next args) config))))))
 
@@ -737,6 +847,9 @@
         server-options {:allow-updates (:allow-updates config)
                         :auth-token    (:auth-token config)
                         :cors-origin   (:cors-origin config)
+                        :bind          (:bind config)
+                        :max-body      (:max-body config)
+                        :max-concurrent (:max-concurrent config)
                         :cluster       (or (:ipc conn-state) (:manager conn-state))
                         :module-name   conn/module-name}
         server (start-sparql-server! repo (:port config) server-options)]
@@ -754,6 +867,12 @@
       (when (and (= "*" (:cors-origin config)) (not (:auth-token config)))
         (println "WARNING: updates enabled with wildcard CORS and no --auth-token; any web")
         (println "         page can issue mutating requests. Set --auth-token and/or --cors-origin.")))
+    (println (str "Listening on " (:bind config) ":" (:port config)
+                  (when (#{"127.0.0.1" "localhost" "::1"} (:bind config))
+                    " (this machine only; --bind 0.0.0.0 for every interface)")))
+    (println (str "Limits: /sparql body " (if (pos? (or (:max-body config) 0)) (str (:max-body config) " bytes") "unlimited")
+                  ", " (if (pos? (or (:max-concurrent config) 0)) (:max-concurrent config) "unlimited")
+                  " concurrent requests"))
     (println (str "SPARQL endpoint ready at http://localhost:" (:port config) "/sparql"))
     (println (str "Graph Store at http://localhost:" (:port config) "/data?graph=<IRI> or ?default"))
     (println (str "Health check at http://localhost:" (:port config) "/health"))

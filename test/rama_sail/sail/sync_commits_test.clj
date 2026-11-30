@@ -95,6 +95,19 @@
     (with-open [^RepositoryConnection c (.getConnection ^SailRepository *reader*)]
       (is (nil? (.getNamespace c prefix))))))
 
+(deftest test-commit-visible-flag
+  (testing "commit-visible? reads the last commit's barrier result through a RepositoryConnection"
+    (with-open [^RepositoryConnection w (.getConnection *writer*)
+                ^RepositoryConnection r (.getConnection *reader*)]
+      (is (nil? (sail/commit-visible? w)) "no commit yet")
+      (.execute (.prepareUpdate w (insert-sparql (unique-graph) 1)))
+      (is (true? (sail/commit-visible? w)))
+      (.execute (.prepareUpdate r (insert-sparql (unique-graph) 1)))
+      (is (nil? (sail/commit-visible? r)) "no barrier without :sync-commits")
+      (with-redefs-fn {#'sail/await-processed! (constantly false)}
+        #(.execute (.prepareUpdate w (insert-sparql (unique-graph) 1))))
+      (is (false? (sail/commit-visible? w)) "barrier timed out"))))
+
 (deftest test-options
   (testing "true picks the in-process barrier on an IPC; bad values are rejected"
     (is (thrown? AssertionError (sail/create-rama-sail *ipc* module-name {:sync-commits :sometimes})))

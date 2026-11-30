@@ -17,8 +17,25 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   form-encoded POST is a CORS "simple request", any web page could fire
   `DELETE WHERE { ?s ?p ?o }` at a reachable server. Updates now require `--allow-updates`,
   an optional `--auth-token` (Bearer) gate, and a configurable `--cors-origin`.
+- **Breaking: the SPARQL server listens on 127.0.0.1 by default.** It listened on every interface.
+  `--bind <addr>` sets the address (`--bind 0.0.0.0` for the old behaviour); `--host` is still the
+  Rama conductor. The Docker image passes `--bind 0.0.0.0` inside the container (`SPARQL_BIND`) and
+  docker-compose publishes the port on the host's 127.0.0.1, as before.
+- **The SPARQL server caps request bodies and concurrent requests.** A `/sparql` body over
+  `--max-body` (default 10 MB) is `413`; more than `--max-concurrent` (default 32) `/sparql` and
+  Graph Store requests at once wait up to 1 s, then get `503` with `Retry-After: 1`. `/health` and
+  `/metrics` are never limited; `0` turns either limit off.
+- **The Bearer token is compared in constant time** (SHA-256 digests, `MessageDigest/isEqual`), so
+  response timing reveals nothing about a guessed token.
 
 ### Added
+- **Writes report whether they are visible yet: `X-Rama-Visible`.** A SPARQL UPDATE with
+  `--sync-commits` and every Graph Store write answer `X-Rama-Visible: true` once queries can see
+  the change. When that wait times out the write still succeeds (it is stored and will apply), with
+  `X-Rama-Visible: false`; a Graph Store write whose wait timed out used to be a `500`. CORS exposes
+  the header to browser clients. Applications that embed the SAIL read the same flag with
+  `rama-sail.sail.adapter/commit-visible?` (or the `CommitVisibility` interface of the SAIL
+  connection).
 - **SPARQL UPDATE can wait until its change is visible, on a real cluster too.** `--sync-commits`
   on the server makes an update return only once a query sent after it sees the change. It is on by
   default in Docker (`SPARQL_SYNC_COMMITS=false` turns it off, e.g. for bulk loads) and off by

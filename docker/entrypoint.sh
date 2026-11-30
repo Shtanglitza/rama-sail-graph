@@ -34,6 +34,11 @@ if [ -n "$SPARQL_AUTH_TOKEN" ]; then SPARQL_ALLOW_UPDATES=${SPARQL_ALLOW_UPDATES
 else SPARQL_ALLOW_UPDATES=${SPARQL_ALLOW_UPDATES:-false}; fi
 SPARQL_CORS_ORIGIN=${SPARQL_CORS_ORIGIN:-*}
 SPARQL_SYNC_COMMITS=${SPARQL_SYNC_COMMITS:-true}   # UPDATE returns once visible; false for bulk loads
+# Inside the container the server must listen on every interface to be reachable
+# through a published port; docker-compose.yml publishes it on 127.0.0.1 only.
+SPARQL_BIND=${SPARQL_BIND:-0.0.0.0}
+SPARQL_MAX_BODY=${SPARQL_MAX_BODY:-}             # bytes; default 10 MB, 0 = no limit
+SPARQL_MAX_CONCURRENT=${SPARQL_MAX_CONCURRENT:-} # default 32, 0 = no limit
 
 # The SPARQL server is a Rama client: Rama's release jars, then ours, as
 # `rama runJava` orders them.
@@ -102,7 +107,9 @@ run_daemon() { # conductor|supervisor
 }
 
 run_sparql() { # extra server flags
-  set -- --port "$SPARQL_PORT" --cors-origin "$SPARQL_CORS_ORIGIN" "$@"
+  set -- --port "$SPARQL_PORT" --bind "$SPARQL_BIND" --cors-origin "$SPARQL_CORS_ORIGIN" "$@"
+  [ -n "$SPARQL_MAX_BODY" ] && set -- "$@" --max-body "$SPARQL_MAX_BODY"
+  [ -n "$SPARQL_MAX_CONCURRENT" ] && set -- "$@" --max-concurrent "$SPARQL_MAX_CONCURRENT"
   [ "$SPARQL_ALLOW_UPDATES" = "true" ] && set -- "$@" --allow-updates
   [ -n "$SPARQL_AUTH_TOKEN" ] && set -- "$@" --auth-token "$SPARQL_AUTH_TOKEN"
   [ "$SPARQL_SYNC_COMMITS" = "true" ] && set -- "$@" --sync-commits

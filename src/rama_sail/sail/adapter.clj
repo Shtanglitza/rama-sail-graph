@@ -382,13 +382,15 @@
    the microbatch that applied the last slice has committed; and until the ns-indexer has committed the *namespace-depot
    records. The commit is durable before this runs, so a timeout or an error
    here only means visibility is unconfirmed: it is logged, and the commit
-   still succeeds."
+   still succeeds. Returns true when visibility was confirmed, false when not."
   [cluster {:keys [module-name timeout-ms pending-clears-qt]} pending-commits-qt
    triple-depot ns-depot triple-ops? ns-ops?]
   (let [deadline (+ (System/currentTimeMillis) timeout-ms)
+        confirmed? (volatile! true)
         pending? (fn [qt] (and qt (pos? (long (rama/foreign-invoke-query qt)))))
-        timed-out #(log/warn "Commit appended, but not yet visible after" timeout-ms
-                             "ms; it will be applied, after this commit returns")]
+        timed-out #(do (vreset! confirmed? false)
+                       (log/warn "Commit appended, but not yet visible after" timeout-ms
+                                 "ms; it will be applied, after this commit returns"))]
     (try
       (when triple-ops?
         (loop [saw-pending? false]
@@ -411,8 +413,26 @@
                  (not (await-processed! cluster module-name "ns-indexer" ns-depot "*namespace-depot" deadline)))
         (timed-out))
       (catch Exception e
+        (vreset! confirmed? false)
         (log/warn e "Commit appended, but waiting for it to become visible failed;"
-                  "it will be applied, possibly after this commit returns")))))
+                  "it will be applied, possibly after this commit returns")))
+    @confirmed?))
+
+(definterface CommitVisibility
+  (lastCommitVisible []))
+
+(defn commit-visible?
+  "Whether the last commit on `conn` (a RamaSail SailConnection, or a
+   SailRepositoryConnection over one) was confirmed visible to queries by the
+   commit barrier (`:sync-commits`): true, or false when the barrier timed out or
+   failed (the commit is durable and will be applied). nil when no barrier ran:
+   no commit yet, `:sync-commits` off, or not a RamaSail connection."
+  [conn]
+  (let [sc (if (instance? org.eclipse.rdf4j.repository.sail.SailRepositoryConnection conn)
+             (.getSailConnection ^org.eclipse.rdf4j.repository.sail.SailRepositoryConnection conn)
+             conn)]
+    (when (instance? CommitVisibility sc)
+      (.lastCommitVisible ^CommitVisibility sc))))
 
 (defn- create-connection [parent-sail ipc triple-depot query-qt list-contexts-qt count-statements-qt
                           ns-depot get-ns-qt list-ns-qt
@@ -425,6 +445,7 @@
   ;; only on a module that accepts :commit records (see commit-depot-records)
   ;; Statistics are fetched lazily on first query and cached for connection lifetime
   (let [pending-ops (atom [])  ;; Vector of [:add quad] or [:del quad] or [:clear-context quad]
+        last-visible (atom nil) ;; see commit-visible?
         pending-ns-ops (atom [])  ;; Vector of namespace operations [:set-ns prefix iri], [:remove-ns prefix], [:clear-ns]
         stats-cache (atom nil) ;; Cached {:data {...} :fetched-at millis}
         stats-lock (Object.)  ;; Lock for thread-safe stats initialization
@@ -460,7 +481,9 @@
                                      (let [empty-stats {:predicate-stats {} :global-stats {}}]
                                        (reset! stats-cache {:data empty-stats :fetched-at now})
                                        empty-stats)))))))))]
-    (proxy [AbstractSailConnection] [parent-sail]
+    (proxy [AbstractSailConnection CommitVisibility] [parent-sail]
+
+      (lastCommitVisible [] @last-visible)
 
       (addStatementInternal [^Resource s ^IRI p ^Value o ^"[Lorg.eclipse.rdf4j.model.Resource;" contexts]
         ;; RDF4J semantics: If contexts array is empty, add to Default Graph (nil).
@@ -743,6 +766,7 @@
               ;; This ensures atomicity: all ops in a transaction share the same timestamp
               tx-time (System/currentTimeMillis)]
           (log/debug "Committing transaction with" op-count "net triple ops (from" (count raw-ops) "raw) and" ns-op-count "namespace ops at tx-time" tx-time)
+          (reset! last-visible nil)
 
           ;; Commit triple operations with tracking for partial failure diagnosis.
           ;; Stamps come from assign-commit-tx-times: bounded clear/add epochs,
@@ -801,12 +825,17 @@
               (log/debug "Sync mode: waiting for ns-indexer record count" total)
               (wait-fn ipc module-name "ns-indexer" total)))
 
+          (when (= :record-count (:mode sync-config))
+            (reset! last-visible true))
+
           ;; Cluster-safe barrier: only when this commit appended something
           ;; (a commit that changed nothing has nothing to read back).
-          (when (and (= :applied (:mode sync-config))
-                     (or (pos? op-count) (pos? ns-op-count)))
-            (await-commit-applied! ipc sync-config (:pending-commits-qt write-config)
-                                   triple-depot ns-depot (pos? op-count) (pos? ns-op-count)))
+          (when (= :applied (:mode sync-config))
+            (reset! last-visible
+                    (if (or (pos? op-count) (pos? ns-op-count))
+                      (await-commit-applied! ipc sync-config (:pending-commits-qt write-config)
+                                             triple-depot ns-depot (pos? op-count) (pos? ns-op-count))
+                      true)))
 
           ;; Only clear buffers after successful commit
           (reset! pending-ops [])

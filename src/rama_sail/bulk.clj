@@ -116,7 +116,8 @@
    and every graph clear. Unlike the pending-commit-count query alone, this
    also covers a record that was appended but that the indexer has not read
    yet. On a store with other writers it waits for their commits too. Throws
-   after `timeout-ms` (default 1 hour).
+   after `timeout-ms` (default 1 hour), an ex-info whose data has
+   `:rama-sail.bulk/timeout true`; what was appended is durable and will apply.
 
    Done after two idle sync rounds in a row that both started after the call:
    the first says the last slice was handed out, the second that the
@@ -143,7 +144,7 @@
          (case step
            :done nil
            :timeout (throw (ex-info "Timed out waiting for the indexer to apply queued commits"
-                                    {:timeout-ms timeout-ms}))
+                                    {::timeout true :timeout-ms timeout-ms}))
            :again (recur)
            (let [outcome (try (run-round! b)
                               (catch Throwable t
