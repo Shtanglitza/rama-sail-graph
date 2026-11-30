@@ -262,11 +262,13 @@
     (-> .getParserConfig (.set BasicParserSettings/NORMALIZE_LANGUAGE_TAGS false))))
 
 (defn load-file!
-  "Bulk-load an RDF file (N-Triples, Turtle, TriG, RDF/XML, ...), streaming:
-   the file is never held in memory. Triples without a graph go to `:context`
-   (default: the default graph). Options as for `load-quads!`, plus :format
-   (an RDFFormat; default: from the file name) and :context (canonical graph
-   string). Returns the load-quads! stats."
+  "Bulk-load an RDF file (N-Triples, Turtle, TriG, N-Quads, RDF/XML, JSON-LD),
+   streaming: the file is never held in memory, except JSON-LD, which the
+   parser reads whole. A JSON-LD file's remote @context must be inline or on
+   RDF4J's list of well-known contexts (JSONLDSettings/WHITELIST). Triples
+   without a graph go to `:context` (default: the default graph). Options as
+   for `load-quads!`, plus :format (an RDFFormat; default: from the file name)
+   and :context (canonical graph string). Returns the load-quads! stats."
   [cluster module-name file & {:keys [format context] :or {context core/DEFAULT-CONTEXT-VAL} :as opts}]
   (let [fmt (rdf-format file format)
         parser (create-parser fmt)]

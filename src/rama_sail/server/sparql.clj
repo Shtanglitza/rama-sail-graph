@@ -28,13 +28,13 @@
            [java.util.concurrent ConcurrentHashMap Semaphore TimeUnit]
            [java.util.function Function]
            [org.eclipse.rdf4j.common.net ParsedIRI]
-           [org.eclipse.rdf4j.model IRI Resource Statement Value]
+           [org.eclipse.rdf4j.model IRI Resource Statement TripleTerm Value]
            [org.eclipse.rdf4j.query QueryLanguage
             TupleQuery GraphQuery BooleanQuery Update]
            [org.eclipse.rdf4j.query.resultio QueryResultIO
             TupleQueryResultFormat BooleanQueryResultFormat]
            [org.eclipse.rdf4j.repository RepositoryConnection]
-           [org.eclipse.rdf4j.rio RDFFormat RDFParseException Rio]
+           [org.eclipse.rdf4j.rio RDFFormat RDFHandler RDFParseException Rio]
            [org.eclipse.rdf4j.rio.helpers AbstractRDFHandler]
            [org.eclipse.rdf4j.repository.sail SailRepository])
   (:gen-class))
@@ -56,10 +56,12 @@
    {:media-type "application/sparql-results+xml"  :format BooleanQueryResultFormat/SPARQL}])
 
 (def ^:private rdf-formats
-  "Supported formats for CONSTRUCT/DESCRIBE graph results."
+  "Supported formats for CONSTRUCT/DESCRIBE results and Graph Store GET. JSON-LD
+   comes last, so a wildcard Accept still gets Turtle."
   [{:media-type "text/turtle"         :format RDFFormat/TURTLE}
    {:media-type "application/rdf+xml"  :format RDFFormat/RDFXML}
-   {:media-type "application/n-triples" :format RDFFormat/NTRIPLES}])
+   {:media-type "application/n-triples" :format RDFFormat/NTRIPLES}
+   {:media-type "application/ld+json"  :format RDFFormat/JSONLD}])
 
 (defn- parse-accept
   "Parse Accept header into ordered list of media types, most preferred first.
@@ -145,6 +147,49 @@
 
     :else "application/octet-stream"))
 
+(defn- no-json-ld? [^Throwable e]
+  (some #(::no-json-ld (ex-data %)) (take-while some? (iterate ex-cause e))))
+
+(defn- rdf-writer-handler
+  "An RDFHandler that writes to `writer`. With `drop-context?` each statement
+   loses its graph: a Graph Store GET returns the triples of one graph, which
+   the JSON-LD writer would otherwise wrap in a named graph. For JSON-LD a
+   triple term throws: JSON-LD has no syntax for one, and RDF4J would write it
+   as an opaque urn:rdf4j:tripleTerm: IRI that reads back as a plain IRI."
+  ^RDFHandler [^RDFHandler writer ^RDFFormat fmt drop-context?]
+  (let [json-ld? (= RDFFormat/JSONLD fmt)]
+    (reify RDFHandler
+      (startRDF [_] (.startRDF writer))
+      (endRDF [_] (.endRDF writer))
+      (handleNamespace [_ prefix uri] (.handleNamespace writer prefix uri))
+      (handleComment [_ comment] (.handleComment writer comment))
+      (handleStatement [_ st]
+        (let [^Statement st st]
+          (when (and json-ld? (instance? TripleTerm (.getObject st)))
+            (throw (ex-info "JSON-LD cannot represent a triple term" {::no-json-ld true})))
+          (.handleStatement writer (if (and drop-context? (.getContext st))
+                                     (.createStatement ser/VF (.getSubject st) (.getPredicate st) (.getObject st))
+                                     st)))))))
+
+(defn- rdf-response
+  "A 200 response with the statements `emit!` sends to the RDFHandler it is
+   given, serialized as `fmt`; 406 when JSON-LD was asked for and the
+   statements hold a triple term."
+  [^RDFFormat fmt drop-context? emit!]
+  (let [baos (ByteArrayOutputStream.)]
+    (try
+      (emit! (rdf-writer-handler (Rio/createWriter fmt baos) fmt drop-context?))
+      {:status 200
+       :headers {"Content-Type" (str (format->content-type fmt) ";charset=utf-8")}
+       :body (.toByteArray baos)}
+      (catch Exception e
+        (if (no-json-ld? e)
+          {:status 406
+           :headers {"Content-Type" "text/plain;charset=utf-8"}
+           :body (str "The result holds an RDF 1.2 triple term, which JSON-LD cannot represent. "
+                      "Ask for text/turtle or application/n-triples.")}
+          (throw e))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Query Extraction
 ;; ---------------------------------------------------------------------------
@@ -216,14 +261,9 @@
 (defn- execute-graph-query
   "Execute a CONSTRUCT/DESCRIBE query and serialize results."
   [^GraphQuery query accept-header]
-  (let [fmt (negotiate-rdf-format accept-header)
-        baos (ByteArrayOutputStream.)
-        writer (Rio/createWriter ^RDFFormat fmt baos)]
-    ;; evaluate(handler) streams statements through the RDF writer
-    (.evaluate query writer)
-    {:status 200
-     :headers {"Content-Type" (str (format->content-type fmt) ";charset=utf-8")}
-     :body (.toByteArray baos)}))
+  ;; evaluate(handler) streams statements through the RDF writer
+  (rdf-response (negotiate-rdf-format accept-header) false
+                (fn [^RDFHandler h] (.evaluate query h))))
 
 (defn- execute-boolean-query
   "Execute an ASK query and serialize results."
@@ -270,7 +310,7 @@
    :auth-token    nil     ; when set, updates require `Authorization: Bearer <token>`
    :cors-origin   "*"     ; Access-Control-Allow-Origin value
    :bind          "127.0.0.1" ; address the HTTP server listens on (start-sparql-server!)
-   :max-body      (* 10 1024 1024) ; largest /sparql request body in bytes (413 above); nil or 0: no limit
+   :max-body      (* 10 1024 1024) ; largest /sparql or JSON-LD request body in bytes (413 above); nil or 0: no limit
    :max-concurrent 32     ; /sparql and /data requests running at once (503 above); nil or 0: no limit
    ;; Graph Store writes (PUT/POST) load through rama-sail.bulk, which needs the
    ;; cluster (IPC or cluster manager) and module name; without them they are 501.
@@ -376,15 +416,17 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private graph-store-upload-formats
-  "Media types a PUT/POST body may have. Triple formats only: the request names
-   the graph, and the protocol does not define a quad payload. Listed rather
-   than looked up with Rio, which also maps text/plain to N-Triples: text/plain
-   is a CORS simple-request type, so a cross-site page could send it without a
-   preflight."
+  "Media types a PUT/POST body may have. The request names the graph, and the
+   protocol does not define a quad payload, so N-Quads and TriG are left out;
+   a JSON-LD body that puts triples in a named graph is a 400 (see
+   `graph-body-handler`). Listed rather than looked up with Rio, which also
+   maps text/plain to N-Triples: text/plain is a CORS simple-request type, so a
+   cross-site page could send it without a preflight."
   {"text/turtle"           RDFFormat/TURTLE
    "application/x-turtle"  RDFFormat/TURTLE
    "application/n-triples" RDFFormat/NTRIPLES
-   "application/rdf+xml"   RDFFormat/RDFXML})
+   "application/rdf+xml"   RDFFormat/RDFXML
+   "application/ld+json"   RDFFormat/JSONLD})
 
 (defn- text-response [status body]
   {:status status
@@ -431,12 +473,16 @@
       (let [^Resource s nil ^IRI p nil ^Value o nil]
         (.hasStatement rc s p o false (contexts-array ctx)))))
 
+(defn- body-media-type
+  "The request's Content-Type without parameters, lowercased, or nil."
+  [request]
+  (some-> (get-in request [:headers "content-type"])
+          (str/split #";") first str/trim str/lower-case))
+
 (defn- upload-format
   "The RDFFormat of the request body from its Content-Type, or nil."
   ^RDFFormat [request]
-  (some-> (get-in request [:headers "content-type"])
-          (str/split #";") first str/trim str/lower-case
-          graph-store-upload-formats))
+  (graph-store-upload-formats (body-media-type request)))
 
 (defn- request-base-iri
   "Base IRI for relative IRIs in a body: the graph IRI, or for the default graph
@@ -449,6 +495,19 @@
                     (when-let [port (:server-port request)] (str ":" port))))
            (:uri request))))
 
+(defn- graph-body-handler
+  "An RDFHandler that calls `f` with each triple of a Graph Store body. The
+   request names the graph, so a statement the body puts in a named graph
+   (JSON-LD can) throws RDFParseException rather than being moved into it."
+  [f]
+  (proxy [AbstractRDFHandler] []
+    (handleStatement [^Statement st]
+      (when-let [g (.getContext st)]
+        (throw (RDFParseException.
+                (str "the body puts triples in the named graph " g
+                     "; a Graph Store body holds the triples of the one graph the request names"))))
+      (f st))))
+
 (defn- load-into-graph!
   "Parse `in` as `fmt` and append every triple to graph `ctx-str` through the
    bulk loader `ldr`. Throws RDFParseException on a malformed body; the chunks
@@ -456,25 +515,35 @@
   [ldr ^InputStream in ^RDFFormat fmt ^String base ctx-str]
   (let [parser (bulk/create-parser fmt)]
     (.setRDFHandler parser
-                    (proxy [AbstractRDFHandler] []
-                      (handleStatement [^Statement st]
-                        (bulk/add-quad! ldr [(ser/val->str (.getSubject st))
-                                             (ser/val->str (.getPredicate st))
-                                             (ser/val->str (.getObject st))
-                                             ctx-str]))))
+                    (graph-body-handler
+                     (fn [^Statement st]
+                       (bulk/add-quad! ldr [(ser/val->str (.getSubject st))
+                                            (ser/val->str (.getPredicate st))
+                                            (ser/val->str (.getObject st))
+                                            ctx-str]))))
     (.parse parser in base)))
 
 (defn- validate-body!
   "Parse `file` as `fmt` without storing anything. Throws RDFParseException."
   [^File file ^RDFFormat fmt ^String base]
   (let [parser (bulk/create-parser fmt)]
-    (.setRDFHandler parser (proxy [AbstractRDFHandler] []))
+    (.setRDFHandler parser (graph-body-handler (fn [_])))
     (with-open [in (io/input-stream file)]
       (.parse parser in base))))
 
+(defn- parse-error-message
+  "The parse error's message, and its cause's: the JSON-LD parser says only
+   \"Could not parse JSONLD\" and puts the reason in the cause."
+  [^Throwable e]
+  (let [msg (.getMessage e)
+        cause (some-> (ex-cause e) .getMessage)]
+    (if (and cause (not (str/includes? (str msg) cause)))
+      (str msg ": " cause)
+      msg)))
+
 (defn- parse-error-response [^RDFFormat fmt ^Exception e appended]
   (text-response 400 (str "Could not parse the request body as " (.getName fmt) ": "
-                          (.getMessage e)
+                          (parse-error-message e)
                           (when (pos? appended)
                             (str "\n" appended " triples from before the error were added.")))))
 
@@ -482,12 +551,8 @@
   (with-open [rc (.getConnection repo)]
     (if-not (graph-exists? rc target)
       (text-response 404 (str "No graph " (:iri target) "."))
-      (let [fmt (negotiate-rdf-format (get-in request [:headers "accept"] "*/*"))
-            baos (ByteArrayOutputStream.)]
-        (.export rc (Rio/createWriter ^RDFFormat fmt baos) (contexts-array (:ctx target)))
-        {:status 200
-         :headers {"Content-Type" (str (format->content-type fmt) ";charset=utf-8")}
-         :body (.toByteArray baos)}))))
+      (rdf-response (negotiate-rdf-format (get-in request [:headers "accept"] "*/*")) true
+                    (fn [^RDFHandler h] (.export rc h (contexts-array (:ctx target))))))))
 
 (defn- await-visible!
   "Wait until the indexer has applied the write: true, or false when the wait
@@ -515,7 +580,8 @@
 
 (defn- graph-store-post
   "Add the body's triples to the graph, streaming: the body is never held in
-   memory. A malformed body is a 400, and the chunks appended before the parse
+   memory (except JSON-LD, which the parser reads whole; wrap-max-body limits
+   it). A malformed body is a 400, and the chunks appended before the parse
    error stay; the response says how many triples that was."
   [^SailRepository repo {:keys [cluster module-name]} request target ^RDFFormat fmt]
   (let [existed? (with-open [rc (.getConnection repo)] (graph-exists? rc target))
@@ -580,12 +646,14 @@
    identification: `?graph=<IRI>` or `?default` names the graph.
 
      GET / HEAD - the graph, in the format the Accept header asks for (Turtle by
-                  default). 404 for a named graph with no triples.
+                  default; JSON-LD is 406 for a graph with a triple term).
+                  404 for a named graph with no triples.
      PUT        - replace the graph with the body (201 if it did not exist, else 204)
      POST       - add the body to the graph (201 if it did not exist, else 204)
      DELETE     - drop the graph (204; 404 for a named graph with no triples)
 
-   A body is Turtle, N-Triples or RDF/XML (415 otherwise). Writes are gated like
+   A body is Turtle, N-Triples, RDF/XML or JSON-LD (415 otherwise); a JSON-LD
+   body that names a graph of its own is a 400. Writes are gated like
    SPARQL Update (`:allow-updates`, `:auth-token`), go through rama-sail.bulk,
    and return once the indexer has applied them, so a query sent after the
    response sees the change; if that wait times out (after an hour) the write
@@ -621,7 +689,7 @@
            (and (#{:put :post} method) (nil? (upload-format request)))
            (text-response 415 (str "Unsupported Content-Type "
                                    (pr-str (get-in request [:headers "content-type"]))
-                                   ". Send text/turtle, application/n-triples or application/rdf+xml."))
+                                   ". Send text/turtle, application/n-triples, application/rdf+xml or application/ld+json."))
 
            :else
            (try
@@ -666,17 +734,20 @@
          (update (handler request) :headers merge cors-headers))))))
 
 (defn wrap-max-body
-  "Answer 413 when a /sparql request body is larger than `max-bytes` (nil or 0:
-   no limit): at once when Content-Length says so, else after reading
-   max-bytes + 1 bytes. The body is read here and handed on in memory; /sparql
-   reads it whole anyway. /data streams its bodies and is not limited."
+  "Answer 413 when a /sparql request body, or a JSON-LD body anywhere, is larger
+   than `max-bytes` (nil or 0: no limit): at once when Content-Length says so,
+   else after reading max-bytes + 1 bytes. The body is read here and handed on
+   in memory; /sparql and the JSON-LD parser read it whole anyway. Other Graph
+   Store bodies stream and are not limited."
   [handler max-bytes]
   (if-not (and max-bytes (pos? max-bytes))
     handler
     (let [too-large (text-response 413 (str "Request body larger than " max-bytes
                                             " bytes (the server's --max-body)."))]
       (fn [request]
-        (if-not (and (= "/sparql" (:uri request)) (:body request))
+        (if-not (and (:body request)
+                     (or (= "/sparql" (:uri request))
+                         (= "application/ld+json" (body-media-type request))))
           (handler request)
           (let [declared (some-> (get-in request [:headers "content-length"]) str/trim parse-long)]
             (if (and declared (> declared max-bytes))
