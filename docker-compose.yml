@@ -77,6 +77,8 @@ services:
       SPARQL_AUTH_TOKEN: ${SPARQL_AUTH_TOKEN:-}
       SPARQL_CORS_ORIGIN: ${SPARQL_CORS_ORIGIN:-*}
       SPARQL_SYNC_COMMITS: ${SPARQL_SYNC_COMMITS:-true}   # false: UPDATE returns before it is visible (faster bulk loads)
+      SPARQL_MAX_BODY: ${SPARQL_MAX_BODY:-}               # /sparql body limit in bytes (default 10 MB; 0 = none)
+      SPARQL_MAX_CONCURRENT: ${SPARQL_MAX_CONCURRENT:-}   # requests at once before 503 (default 32; 0 = none)
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:7200/health"]
       interval: 10s

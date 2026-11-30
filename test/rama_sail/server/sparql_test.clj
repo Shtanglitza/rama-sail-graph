@@ -8,6 +8,7 @@
             [clojure.string :as str]
             [com.rpl.rama :as rama]
             [com.rpl.rama.test :as rtest]
+            [rama-sail.bulk :as bulk]
             [rama-sail.core :as core :refer [RdfStorageModule]]
             [rama-sail.module.indexer :as idx]
             [rama-sail.sail.adapter :as rsail]
@@ -256,6 +257,40 @@
         (is (= 200 (:status resp)))
         (is (= "v" (get-in (first bindings) ["o" "value"])))))))
 
+(defn- with-sync-repo
+  "Call (f repo) with a repository whose SAIL waits for commits to apply."
+  [f]
+  (let [repo (doto (SailRepository. (rsail/create-rama-sail *ipc* module-name {:sync-commits :applied}))
+               (.init))]
+    (try (f repo) (finally (.shutDown repo)))))
+
+(deftest test-update-visibility-header
+  (let [insert #(str "INSERT DATA { <http://ex.org/vis-" % "> <http://ex.org/p> \"v\" }")
+        seen? (fn [id] (= "v" (-> (get-request (str "SELECT ?o WHERE { <http://ex.org/vis-" id "> <http://ex.org/p> ?o }"))
+                                  parse-json-body (get-in ["results" "bindings"]) first (get-in ["o" "value"]))))]
+    (testing "without --sync-commits no barrier runs, so there is no X-Rama-Visible"
+      (let [resp (post-update (sparql/build-app *repo* {:allow-updates true}) (insert (System/nanoTime)))]
+        (is (= 200 (:status resp)))
+        (is (not (contains? (:headers resp) "X-Rama-Visible")))))
+    (testing "with the commit barrier, X-Rama-Visible: true and a query sees the write at once"
+      (with-sync-repo
+        (fn [repo]
+          (let [id (System/nanoTime)
+                resp (post-update (sparql/build-app repo {:allow-updates true}) (insert id))]
+            (is (= 200 (:status resp)))
+            (is (= "true" (get-in resp [:headers "X-Rama-Visible"])))
+            (is (seen? id))))))
+    (testing "when the barrier times out the update still succeeds, with X-Rama-Visible: false"
+      (with-sync-repo
+        (fn [repo]
+          (let [id (System/nanoTime)
+                resp (with-redefs-fn {#'rsail/await-processed! (constantly false)}
+                       #(post-update (sparql/build-app repo {:allow-updates true}) (insert id)))]
+            (is (= 200 (:status resp)))
+            (is (= "false" (get-in resp [:headers "X-Rama-Visible"])))
+            (wait-mb!)
+            (is (seen? id) "the write is durable and applies")))))))
+
 (deftest test-root-endpoint
   (testing "GET / returns welcome message"
     (let [resp (*handler* {:request-method :get
@@ -451,3 +486,25 @@
       (let [app (sparql/build-app *repo* {:allow-updates true})]
         (is (= 501 (:status (gsp app :put (graph-param g) :content-type "text/turtle" :body body :auth nil))))))
     (is (= 404 (:status (gsp (gsp-app) :get (graph-param g)))) "nothing was written")))
+
+(deftest test-gsp-visibility-header
+  (let [app (gsp-app)
+        body "<http://ex.org/a> <http://ex.org/p> \"1\" ."
+        put! #(gsp app :put (graph-param %) :content-type "application/n-triples" :body body)]
+    (testing "a write that applied in time says X-Rama-Visible: true"
+      (let [g (unique-graph) resp (put! g)]
+        (is (= 201 (:status resp)))
+        (is (= "true" (get-in resp [:headers "X-Rama-Visible"])))
+        (is (= "true" (get-in (gsp app :delete (graph-param g)) [:headers "X-Rama-Visible"])))))
+    (testing "a write whose wait timed out still succeeds, with X-Rama-Visible: false"
+      (let [g (unique-graph)
+            resp (with-redefs [bulk/await-applied! (fn [& _] (throw (ex-info "timed out" {:rama-sail.bulk/timeout true})))]
+                   (put! g))]
+        (is (= 201 (:status resp)))
+        (is (= "false" (get-in resp [:headers "X-Rama-Visible"])))
+        (bulk/await-applied! *ipc* module-name)
+        (is (= #{body} (graph-lines app (graph-param g))))))
+    (testing "any other failure while waiting is still a 500"
+      (let [resp (with-redefs [bulk/await-applied! (fn [& _] (throw (ex-info "boom" {})))]
+                   (put! (unique-graph)))]
+        (is (= 500 (:status resp)))))))
