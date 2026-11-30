@@ -121,10 +121,17 @@
    there must keep the path's order (see arbitrary-length-path-query-topology)."
   false)
 
-(defmethod tuple-expr->plan Join [^Join j]
-  (let [left-plan (tuple-expr->plan (.getLeftArg j))
-        right-plan (tuple-expr->plan (.getRightArg j))
-        join-vars (compute-join-vars (.getLeftArg j) (.getRightArg j))
+(defn- group-filter
+  "`expr` when it is a FILTER of the enclosing group (one that does not open a
+   variable scope), else nil."
+  [^TupleExpr expr]
+  (when (and (instance? Filter expr) (not (.isVariableScopeChange ^Filter expr)))
+    expr))
+
+(defn- compile-join [^TupleExpr left ^TupleExpr right]
+  (let [left-plan (tuple-expr->plan left)
+        right-plan (tuple-expr->plan right)
+        join-vars (compute-join-vars left right)
         should-swap? (and (not *keep-join-order*)
                           (< (estimate-plan-cardinality left-plan)
                              (estimate-plan-cardinality right-plan)))]
@@ -137,6 +144,27 @@
        :left left-plan
        :right right-plan
        :join-vars join-vars})))
+
+(defmethod tuple-expr->plan Join [^Join j]
+  ;; RDF4J's parser applies a FILTER written before an OPTIONAL only to the
+  ;; part of the group up to that OPTIONAL: `{ FILTER(f) OPTIONAL {..} VALUES .. }`
+  ;; parses as Join(Filter(f, LeftJoin(..)), VALUES). RDF4J's join optimizer
+  ;; then usually evaluates VALUES first and passes its bindings into the
+  ;; filtered side, so f sees VALUES' variables (it does not when its
+  ;; statistics rank a pattern below the VALUES table). Follow that: a group
+  ;; FILTER joined with VALUES goes above the join. Filters joined with
+  ;; anything else keep RDF4J's parsed scope, as RDF4J evaluates them, and a
+  ;; subgroup's FILTER opens a scope and never moves (README, "RDF4J SAIL
+  ;; Compliance").
+  (let [left (.getLeftArg j)
+        right (.getRightArg j)
+        lf (when (instance? BindingSetAssignment right) (group-filter left))
+        rf (when (instance? BindingSetAssignment left) (group-filter right))]
+    (if-let [^Filter f (or lf rf)]
+      {:op :filter
+       :sub-plan (compile-join (if lf (.getArg f) left) (if rf (.getArg f) right))
+       :expr (value-expr->plan (.getCondition f))}
+      (compile-join left right))))
 
 (defmethod tuple-expr->plan LeftJoin [^LeftJoin j]
   (cond-> {:op :left-join

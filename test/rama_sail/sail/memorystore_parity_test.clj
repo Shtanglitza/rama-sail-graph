@@ -125,11 +125,26 @@ _:b2 <http://ex/w7c> \"X\" .
 
 (use-fixtures :once parity-fixture)
 
-(defn- rows [repo sparql]
-  (with-open [c (.getConnection repo)
-              it (.evaluate (.prepareTupleQuery c sparql))]
+(defn- conn-rows [conn sparql]
+  (with-open [it (.evaluate (.prepareTupleQuery conn sparql))]
     (mapv (fn [bs] (into {} (for [b bs] [(.getName b) (str (.getValue b))])))
           (iterator-seq it))))
+
+(defn- rows [repo sparql]
+  (with-open [c (.getConnection repo)]
+    (conn-rows c sparql)))
+
+(defn- fallback-rows
+  "Rows of `sparql` read in a transaction that holds an unrelated pending add:
+   RamaSail then evaluates the query with RDF4J (the fallback path)."
+  [repo sparql]
+  (with-open [c (.getConnection repo)]
+    (.begin c)
+    (try
+      (let [z (.createIRI (SimpleValueFactory/getInstance) "http://ex/pending-zz")]
+        (.add c z z z (make-array Resource 0))
+        (conn-rows c sparql))
+      (finally (.rollback c)))))
 
 (defn- parity!
   "Assert Rama and MemoryStore agree on `sparql` (bag; also order when
@@ -158,6 +173,36 @@ _:b2 <http://ex/w7c> \"X\" .
                                            FILTER(?a != ?b) }")))))
   (testing "OPTIONAL var used by a later triple (unbound -> joins with all)"
     (parity! (str P "SELECT ?s ?x ?o { ?s :name ?n OPTIONAL { ?s :w7alt ?x } ?x :w7q ?o }"))))
+
+(deftest test-filter-before-optional-scope
+  ;; RDF4J's parser applies a FILTER written before an OPTIONAL to the part of
+  ;; the group up to that OPTIONAL only. RamaSail follows RDF4J's evaluation of
+  ;; that algebra (README, "RDF4J SAIL Compliance").
+  (let [q-values #(str P "SELECT * { FILTER(isIRI(?a)) OPTIONAL { :alice " % " ?b }
+                          VALUES ?a { :x \"lit\" } }")]
+    (testing "joined with VALUES, the filter sees the VALUES var (RDF4J evaluates VALUES first)"
+      (is (= 2 (count (parity! (q-values ":nick")))))
+      ;; MemoryStore returns [] here: its statistics put the empty OPTIONAL
+      ;; pattern before the VALUES table. RDF4J over RamaSail (the fallback
+      ;; path) evaluates VALUES first, and the Rama path agrees with it.
+      (is (= [{"a" "http://ex/x"}]
+             (rows *rama* (q-values ":nope"))
+             (fallback-rows *rama* (q-values ":nope")))))
+    (testing "the Rama path and the fallback path agree"
+      (doseq [q [(q-values ":nick")
+                 (str P "SELECT * { FILTER(BOUND(?c)) OPTIONAL { :alice :nick ?n } ?d :city ?c }")]]
+        (is (= (frequencies (rows *rama* q)) (frequencies (fallback-rows *rama* q))) q))))
+  (testing "joined with a pattern, the filter keeps RDF4J's scope (no rows)"
+    (is (empty? (parity! (str P "SELECT * { FILTER(BOUND(?c)) OPTIONAL { :alice :nick ?n } ?d :city ?c }"))))
+    (is (empty? (parity! (str P "SELECT * { FILTER(BOUND(?c)) OPTIONAL { :alice :nope ?n } ?d :city ?c }")))))
+  (testing "a FILTER after the OPTIONALs applies to the whole group"
+    (is (= 1 (count (parity! (str P "SELECT * { OPTIONAL { :alice :nick ?b } FILTER(isIRI(?a) && ?b != \"Al\")
+                                               VALUES ?a { :x \"lit\" } }")))))
+    (is (= 2 (count (parity! (str P "SELECT * { OPTIONAL { :alice :nick ?b } OPTIONAL { :alice :city ?c }
+                                               FILTER(isIRI(?a)) VALUES ?a { :x \"lit\" } }"))))))
+  (testing "a subgroup FILTER does not see the VALUES of the outer group"
+    (is (empty? (parity! (str P "SELECT * { { OPTIONAL { :alice :nick ?b } FILTER(isIRI(?a)) }
+                                           VALUES ?a { :x \"lit\" } }"))))))
 
 (deftest test-self-join-ordering-parity
   ;; Subjects of :w7c are {_:b1 _:b2 :i1 :i2}.

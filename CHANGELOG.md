@@ -242,6 +242,13 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     IRIs and custom datatypes are a type error), as in SPARQL, RDF4J and Jena.
 
 ### Fixed
+- **A `FILTER` before an `OPTIONAL` now sees the group's `VALUES`, as in RDF4J.** For
+  `{ FILTER(isIRI(?a)) OPTIONAL { ... } VALUES ?a { ... } }`, RDF4J's parser places the filter below
+  the join with `VALUES`, and RDF4J evaluates the `VALUES` table first, so the filter sees `?a`. The
+  Rama path evaluated the filter where it was parsed, with `?a` unbound, and returned no rows, while
+  the same query in a transaction with pending changes (RDF4J's evaluation) returned them. Both paths
+  now return the `VALUES` rows that pass. Other filters written before an `OPTIONAL` keep RDF4J's
+  scope (README, "RDF4J SAIL Compliance").
 - **A triple stored in several graphs now matches once per graph on every query path.** Outside
   `GRAPH`, a pattern returned such a triple once when the query ran in the Rama module and once per
   graph when RDF4J evaluated it (fallback operators such as `MINUS`, or a transaction with pending

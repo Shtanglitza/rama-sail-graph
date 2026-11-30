@@ -203,6 +203,23 @@
       (is (contains-op? optimized :filter)
           "Filter should be present in optimized plan"))))
 
+(deftest test-group-filter-lifted-above-values-join
+  (testing "a group FILTER below the VALUES join is lifted above it"
+    (let [plan (parse-and-plan "SELECT * { FILTER(isIRI(?a)) OPTIONAL { <http://ex/n1> <http://ex/q> ?b }
+                                           VALUES ?a { <http://ex/n2> } }")]
+      (is (= :filter (get-in plan [:sub-plan :op])))
+      (is (= :join (get-in plan [:sub-plan :sub-plan :op])))))
+  (testing "a group FILTER joined with a pattern keeps RDF4J's scope"
+    (let [plan (parse-and-plan "SELECT * { FILTER(BOUND(?c)) OPTIONAL { <http://ex/n1> <http://ex/q> ?b }
+                                           ?d <http://ex/city> ?c }")]
+      (is (= :join (get-in plan [:sub-plan :op])))
+      (is (contains-op? (get-in plan [:sub-plan]) :filter))))
+  (testing "a subgroup FILTER (its own scope) stays below the join"
+    (let [plan (parse-and-plan "SELECT * { { OPTIONAL { <http://ex/n1> <http://ex/q> ?b } FILTER(isIRI(?a)) }
+                                           VALUES ?a { <http://ex/n2> } }")]
+      (is (= :join (get-in plan [:sub-plan :op])))
+      (is (contains-op? (get-in plan [:sub-plan]) :filter)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Integration Tests
 ;;; ---------------------------------------------------------------------------

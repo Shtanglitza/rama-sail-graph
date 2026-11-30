@@ -420,6 +420,15 @@ not change when an application moves between RDF4J stores, and so the Rama path 
 evaluation (used for fallback operators and transactions with pending changes) agree. Use `DISTINCT`
 for set semantics. `GRAPH ?g { ... }` is unaffected: it returns one row per graph either way.
 
+**A `FILTER` written before an `OPTIONAL`** applies, as RDF4J parses it, only to the part of the group up
+to that `OPTIONAL`, where the SPARQL spec applies a group's filters to the whole group. In
+`SELECT * { FILTER(BOUND(?c)) OPTIONAL { ... } ?d :city ?c }` the filter runs before `?c` is bound and
+RDF4J returns no rows; RamaSail does the same. When the rest of the group is `VALUES`, RDF4J usually
+evaluates the `VALUES` table first, so the filter does see its variables, and RamaSail follows that:
+`{ FILTER(isIRI(?a)) OPTIONAL { ... } VALUES ?a { ... } }` keeps the `VALUES` rows that pass. (RDF4J
+stores whose statistics rank a pattern of the group below the `VALUES` table can still return no rows
+here.) Write the `FILTER` after the `OPTIONAL` to have it apply to the whole group in every store.
+
 REPL verification showed that basic nested `SELECT` subqueries can compile into Rama plans and run server-side, so subquery support is at least partial and should not be described as fallback-only.
 
 ### W3C RDF 1.2 and SPARQL 1.2 Conformance
