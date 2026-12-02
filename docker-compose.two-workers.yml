@@ -1,0 +1,36 @@
+# Adds a second supervisor to docker-compose.yml and deploys the module on two
+# worker processes, one per supervisor, so its tasks run in two JVMs on one host:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.two-workers.yml up -d --build
+#
+# Two supervisors are still within Rama's free licence (up to two nodes). This
+# is how the commit barrier was checked across worker processes; it is not a
+# multi-machine setup and gives no extra capacity on one host. Each worker gets
+# RAMA_WORKER_JAVA_OPTS (default 1 GB here, so both fit in Docker Desktop's VM).
+#
+# The worker count is fixed when the module is launched: switching between this
+# file and docker-compose.yml alone needs `down -v` and a fresh load.
+
+services:
+  supervisor2:
+    image: rama-sail-graph:local
+    pull_policy: never
+    restart: unless-stopped
+    command: supervisor
+    hostname: supervisor2
+    depends_on: [conductor]
+    environment:
+      RAMA_SUPERVISOR_HOST: supervisor2
+    volumes:
+      - supervisor2-data:/var/lib/rama
+      - supervisor2-logs:/opt/rama/logs
+
+  deploy:
+    depends_on: [conductor, supervisor, supervisor2]
+    environment:
+      RAMA_WORKERS: "2"
+      RAMA_WORKER_JAVA_OPTS: ${RAMA_WORKER_JAVA_OPTS:--Xmx1g}
+
+volumes:
+  supervisor2-data:
+  supervisor2-logs:

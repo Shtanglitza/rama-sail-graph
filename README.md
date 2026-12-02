@@ -194,12 +194,33 @@ The Rama Cluster UI is at http://localhost:8888. Ports are published on `127.0.0
 | `SPARQL_CORS_ORIGIN` | `*` | `--cors-origin` |
 | `SPARQL_BIND` | `0.0.0.0` | `--bind` inside the container. The port is published on `127.0.0.1` of the host, so the server is still reachable from your machine only. |
 | `SPARQL_MAX_BODY`, `SPARQL_MAX_CONCURRENT` | `10485760`, `32` | `--max-body`, `--max-concurrent` |
-| `SPARQL_SYNC_COMMITS` | `true` | SPARQL UPDATE returns once the change is visible to queries (`--sync-commits`), about 0.35–0.5 s per update on the Docker cluster. `false` returns as soon as the update is stored (about 10 ms), which suits bulk loads with no reads in between. |
+| `SPARQL_SYNC_COMMITS` | `true` | SPARQL UPDATE returns once the change is visible to queries (`--sync-commits`), about 1 s per update on the Docker cluster (laptop, Dec 2, 2026). `false` returns as soon as the update is stored (about 10 ms), which suits bulk loads with no reads in between. |
 | `SPARQL_JAVA_OPTS` | `-Xss6m -Xmx3g` (`ipc`), `-Xss6m -Xmx1g` (cluster) | SPARQL server JVM options |
 | `RAMA_WORKER_JAVA_OPTS` | `-Xmx2g` | Rama worker JVM options, applied when the module is first deployed |
 | `RAMA_TASKS`, `RAMA_THREADS` | `4`, `2` | Module parallelism, applied when the module is first deployed |
+| `RAMA_WORKERS` | `1` (`2` in the two-worker file) | Worker processes, applied when the module is first deployed; the deploy waits for as many supervisors |
 
 Other clients of the cluster must run on the compose network: the Rama client connects to the supervisor by its container host name.
+
+**Two workers on one host** ([docker-compose.two-workers.yml](docker-compose.two-workers.yml)) adds a second supervisor and deploys the module on two worker processes, so its tasks run in two JVMs (still within the free licence). It gives no extra capacity on one machine; it is how the commit barrier was checked across processes. The worker count is fixed when the module is launched, so switching to or from it needs `down -v`.
+
+```bash
+export COMPOSE_FILE=docker-compose.yml:docker-compose.two-workers.yml
+SPARQL_AUTH_TOKEN=s3cret docker compose up -d --build
+docker/ryow-stress.py s3cret --threads 8 --rounds 10   # write, then read it back at once
+```
+
+The script writes through SPARQL UPDATE (with `--sync-commits`) and the Graph Store protocol, and after every write reads it back at once by subject, by predicate and object, and per graph: three indexes partitioned by different keys, so the reads go to other tasks than the one that queued the write. Checked Dec 2, 2026 (Rama 1.10.0, 4 tasks, Docker Desktop on a laptop), every write answered `X-Rama-Visible: true` and no read missed its write:
+
+| Setup | Run | Writes | Reads checked | Stale reads |
+|-------|-----|--------|---------------|-------------|
+| 2 workers (1 GB each) | 1 writer, 20 rounds | 140 | 400 | 0 |
+| | 8 writers, 10 rounds each | 560 | 1,600 | 0 |
+| | 4 writers, 12,000-triple commits and clears (several microbatches each) | 148 | 416 | 0 |
+| 1 worker (2 GB) | 1 writer, 20 rounds | 140 | 400 | 0 |
+| | 8 writers, 10 rounds each | 560 | 1,600 | 0 |
+
+As a control, with `SPARQL_SYNC_COMMITS=false` 70 of 90 reads missed. A second worker process barely changed write latency: medians in the 1-writer and 8-writer runs were 0.9–1.2 s per UPDATE with two workers and 0.9–1.1 s with one, and 1.8–3.2 s and 1.5–3.0 s per small Graph Store write. A multi-machine cluster has not been tested.
 
 **Logs.** `docker compose logs -f` shows every service. The conductor's and supervisor's lines carry the Rama log file they come from: `[worker-3001.log]` is the worker that runs the module (topology and query errors), `[supervisor.log]` and `[conductor.log]` the daemons. The files themselves are kept in the `conductor-logs` and `supervisor-logs` volumes (`/opt/rama/logs`). The SPARQL server logs warnings and errors; request counts and latencies are at `/metrics`.
 
