@@ -2,8 +2,8 @@
 # Entry point of the rama-sail-graph image. The first argument picks the role:
 #
 #   ipc         SPARQL endpoint on an in-process Rama cluster (one container, data lost on exit)
-#   conductor   Rama conductor            } a single-node cluster;
-#   supervisor  Rama supervisor           } see docker-compose.yml
+#   conductor   Rama conductor            } a Rama cluster; see docker-compose.yml
+#   supervisor  Rama supervisor           } (and docker-compose.two-workers.yml)
 #   deploy      launch the module on the cluster unless it is already running
 #   update      redeploy the module with this image's code (keeps the data)
 #   sparql      SPARQL endpoint on the cluster
@@ -26,6 +26,7 @@ SUPERVISOR_JAVA_OPTS=${SUPERVISOR_JAVA_OPTS:--Xmx256m}
 RAMA_WORKER_JAVA_OPTS=${RAMA_WORKER_JAVA_OPTS:--Xmx2g}
 RAMA_TASKS=${RAMA_TASKS:-4}
 RAMA_THREADS=${RAMA_THREADS:-2}
+RAMA_WORKERS=${RAMA_WORKERS:-1}   # worker processes; deploy waits for this many supervisors
 SPARQL_PORT=${SPARQL_PORT:-7200}
 SPARQL_AUTH_TOKEN=${SPARQL_AUTH_TOKEN:-}
 # Writes are on when a token gates them; without one, only when asked for, since
@@ -137,12 +138,12 @@ wait_for() { # description seconds command...
 }
 
 conductor_ready() { [ "$(rama conductorReady 2>/dev/null | tail -n 1)" = "true" ]; }
-supervisor_up() { [ "$(rama numSupervisors 2>/dev/null | tail -n 1)" -ge 1 ] 2>/dev/null; }
+supervisors_up() { [ "$(rama numSupervisors 2>/dev/null | tail -n 1)" -ge "$RAMA_WORKERS" ] 2>/dev/null; }
 module_running() { [ "$(module_state)" = "RUNNING" ]; }
 
 deploy() {
   wait_for "the conductor" 300 conductor_ready
-  wait_for "a supervisor" 300 supervisor_up
+  wait_for "$RAMA_WORKERS supervisor(s)" 300 supervisors_up
   state=$(module_state)
   echo "Module state: ${state:-none}"
   case "$state" in
@@ -154,7 +155,7 @@ deploy() {
   attempt=1
   while :; do
     out=$(rama deploy --action launch --jar "$APP/rama-sail-module.jar" --module "$MODULE" \
-            --tasks "$RAMA_TASKS" --threads "$RAMA_THREADS" --workers 1 --replicationFactor 1 \
+            --tasks "$RAMA_TASKS" --threads "$RAMA_THREADS" --workers "$RAMA_WORKERS" --replicationFactor 1 \
             --configOverrides /tmp/worker-overrides.yaml 2>&1) || true
     echo "$out"
     # A launch onto an existing module fails but leaves the old one running, so

@@ -29,6 +29,12 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   response timing reveals nothing about a guessed token.
 
 ### Added
+- **Docker: two workers on one host.** `docker-compose.two-workers.yml` adds a second supervisor and
+  deploys the module on two worker processes (`RAMA_WORKERS`, new in the entrypoint, default 1; the
+  deploy waits for that many supervisors). `docker/ryow-stress.py` writes through SPARQL UPDATE and
+  the Graph Store protocol and reads every write back at once; with it the commit barrier was
+  checked across the two workers (848 writes, 2,416 reads checked, none stale, every write
+  `X-Rama-Visible: true`). One host only, not a multi-machine cluster.
 - **JSON-LD.** CONSTRUCT/DESCRIBE results and Graph Store GET answer `application/ld+json` when the
   `Accept` header asks for it (Turtle stays the default), Graph Store PUT/POST take JSON-LD bodies,
   and `bulk/load-file!` reads `.jsonld` files (new dependency `rdf4j-rio-jsonld`). A JSON-LD body
