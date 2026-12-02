@@ -512,7 +512,7 @@
 (defn get-all-predicate-stats-query-topology [topologies]
   (<<query-topology topologies "get-all-predicate-stats" [:> *all-stats]
                     (|all)
-                    ;; submap: a row's occurrence counters are subindexed and cannot be read whole
+                    ;; submap: only the fields the statistics expose
                     (local-select> [ALL (collect-one FIRST) LAST (submap idx/predicate-stats-fields)]
                                    $$predicate-stats {:allow-yield? true} :> [*predicate *stats])
                     (|origin)

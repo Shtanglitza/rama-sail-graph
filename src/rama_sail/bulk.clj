@@ -243,6 +243,9 @@
      :commit-ops-per-microbatch - raise the indexer's apply budget for this
        load (see core/set-indexer-option! for the risk) and restore the
        default afterwards. The setting is store-wide while the load runs.
+       A larger budget needs more worker heap (see
+       rama-sail.module.indexer/commit-ops-per-microbatch): 30,000 fits
+       Rama's default 4 GB worker heap with room to spare, 60,000 only just.
    Returns {:count :time-ms :triples-per-sec :total-time-ms}."
   [cluster module-name quads & {:as opts}]
   (run-load! cluster module-name opts (fn [ldr] (doseq [q quads] (add-quad! ldr q)))))

@@ -90,6 +90,8 @@
       (is (= 1 (rama/foreign-select-one (keypath p :count) (pstate "$$predicate-stats")))
           "predicate :count must be 1, not 2")
       (is (= 1 (rama/foreign-select-one (keypath p :distinct-subjects) (pstate "$$predicate-stats"))))
+      (is (= 1 (rama/foreign-select-one (keypath p :distinct-objects) (pstate "$$predicate-stats")))
+          "the duplicate add may create the $$posc entry first; it still counts once")
       (is (= (inc triples-before) (global-stat :total-triples))
           ":total-triples must grow by exactly 1")
       (is (= (inc subjects-before) (global-stat :total-subjects))
@@ -112,6 +114,8 @@
         (is (not (subject-present? s)) "quad deleted")
         (is (= 0 (or (rama/foreign-select-one (keypath p :count) (pstate "$$predicate-stats")) 0))
             "predicate :count must return to 0")
+        (is (= 0 (rama/foreign-select-one (keypath p :distinct-subjects) (pstate "$$predicate-stats"))))
+        (is (= 0 (rama/foreign-select-one (keypath p :distinct-objects) (pstate "$$predicate-stats"))))
         (is (= (dec triples-after-add) (global-stat :total-triples))
             ":total-triples must shrink by exactly 1, not 2")))))
 
@@ -162,17 +166,14 @@
           "predicate vanished — :total-predicates back to baseline"))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Occurrence counters ($$predicate-stats :subjects / :objects,
-;;; $$type-subject-count, $$subject-type-count) never keep a 0: a counter that
-;;; reaches 0 is removed with its emptied parent map, and the add path treats
-;;; nil or 0 as a first occurrence.
+;;; Occurrence counters ($$type-subject-count, $$subject-type-count) never keep
+;;; a 0: a counter that reaches 0 is removed with its emptied parent map, and the
+;;; add path treats nil or 0 as a first occurrence. A predicate's distinct
+;;; subject/object counts follow $$spoc and $$posc.
 ;;; ---------------------------------------------------------------------------
 
 (defn- has-key? [pstate-name k]
   (boolean (rama/foreign-select-one [(keypath k) (view some?)] (pstate pstate-name))))
-
-(defn- pred-counters-present? [p k]
-  (boolean (rama/foreign-select-one [(keypath p k) (view some?)] (pstate "$$predicate-stats"))))
 
 (defn- pred-stat [p k]
   (rama/foreign-select-one (keypath p k) (pstate "$$predicate-stats")))
@@ -195,8 +196,6 @@
       (append-both! :del)
       (settle! #(not (subject-present? s)))
       (is (not (subject-present? s)) "both quads deleted")
-      (is (not (pred-counters-present? p :subjects)) "p's stats row keeps no empty :subjects map")
-      (is (not (pred-counters-present? p :objects)) "p's stats row keeps no empty :objects map")
       (is (not (has-key? "$$type-subject-count" t)) "$$type-subject-count keeps no empty map for the type")
       (is (not (has-key? "$$subject-type-count" s)) "$$subject-type-count keeps no empty map for s")
       (is (= [] (invoke "get-subjects-by-type" t)))
@@ -229,8 +228,6 @@
       (rama/foreign-append! (depot) [:del [s p o c1]])
       (rama/foreign-append! (depot) [:del [s idx/RDF-TYPE-PREDICATE t c1]])
       (is (settle! #(= 1 (pred-stat p :count))))
-      (is (= 1 (ctr "$$predicate-stats" (keypath p :subjects s))))
-      (is (= 1 (ctr "$$predicate-stats" (keypath p :objects o))))
       (is (= 1 (ctr "$$type-subject-count" (keypath t s))))
       (is (= 1 (ctr "$$subject-type-count" (keypath s t))))
       (is (= 1 (pred-stat p :distinct-subjects)) "s still has a triple with p")
@@ -572,3 +569,37 @@
         (rama-sail.core/set-indexer-option! (depot) :commit-ops-per-microbatch idx/commit-ops-per-microbatch)
         (wait-until 30000 #(= idx/commit-ops-per-microbatch (option)))))))
 
+(deftest test-distinct-counts-follow-the-indexes
+  (testing "adds, deletes and a graph clear in one commit (one microbatch) leave exact distinct counts"
+    ;; A distinct count changes when a $$spoc s -> p or $$posc p -> o entry
+    ;; appears or disappears; the changes reach the predicate's task in any
+    ;; order within a microbatch. Few subjects and objects make different
+    ;; quads share entries, so a -1 can arrive before a +1. Each quad appears
+    ;; at most once per commit (ops of one commit run in no fixed order).
+    (let [p (unique-iri "dc-p")
+          gs (mapv #(unique-iri (str "dc-g" %)) (range 2))
+          all-quads (vec (for [i (range 4) j (range 4) g gs]
+                           [(str "<http://ex/dc-s" i ">") p (str "\"o" j "\"") g]))
+          rnd (java.util.Random. 4242)
+          some-of (fn [qs pct] (set (filter (fn [_] (< (.nextInt rnd 100) pct)) qs)))
+          check! (fn [quads what]
+                   (is (wait-until 30000 #(and (idle?) (= (count quads) (or (pred-stat p :count) 0))))
+                       (str what ": :count"))
+                   (is (= (count (set (map first quads))) (pred-stat p :distinct-subjects))
+                       (str what ": :distinct-subjects"))
+                   (is (= (count (set (map #(nth % 2) quads))) (pred-stat p :distinct-objects))
+                       (str what ": :distinct-objects")))
+          after1 (some-of all-quads 60)
+          ;; commit 2: clear graph 0, delete some survivors, add (or re-add) some absent quads
+          cleared (into #{} (remove #(= (gs 0) (nth % 3))) after1)
+          dels (some-of (sort cleared) 40)
+          adds (some-of (remove cleared all-quads) 50)
+          after2 (into (reduce disj cleared dels) adds)]
+      (rama/foreign-append! (depot) [:commit (mapv (fn [q] [:add q 1000]) (sort after1))])
+      (check! after1 "after one commit of adds")
+      (rama/foreign-append! (depot) [:commit (-> [[:clear-context [nil nil nil (gs 0)] 1000]]
+                                                 (into (map (fn [q] [:del q 1000])) (sort dels))
+                                                 (into (map (fn [q] [:add q 1000])) (shuffle (vec adds))))])
+      (check! after2 "after a clear, deletes and adds in one commit")
+      (is (= after2 (into (graph-quads (gs 0)) (graph-quads (gs 1))))
+          "the store holds exactly the expected quads (adds into the cleared graph survive)"))))

@@ -154,10 +154,13 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   visible on the in-process cluster on a laptop SSD (median 3.0 s against 4.2 s, 40 writes per run,
   runs in ABBA order). `$$type-subjects` and `$$subject-types`
   are gone: they held exactly the keys of `$$type-subject-count` and `$$subject-type-count`, which the
-  type-view queries now read. `$$pred-subj-count` and `$$pred-obj-count` moved into
-  `$$predicate-stats` as the subindexed maps `:subjects` and `:objects` of each predicate's row (read
-  a row's statistics with `submap` over `rama-sail.module.indexer/predicate-stats-fields`; a whole
-  row can no longer be selected). `$$commit-clock` is now `:commit-clock` in `$$indexer-config`.
+  type-view queries now read. `$$pred-subj-count` and `$$pred-obj-count` are gone: a predicate's
+  distinct subject and object counts change when `$$spoc` gains or loses a subject -> predicate
+  entry and `$$posc` a predicate -> object entry, decided in the same event as the index write.
+  `$$commit-clock` is now `:commit-clock` in `$$indexer-config`. (From Nov 29 to Dec 2, 2026 main
+  instead kept the two counters inside `$$predicate-stats` rows, which ran the 4 GB worker out of
+  heap on a 1M-triple bulk load at `:commit-ops-per-microbatch 60000`; a module deployed from main
+  in that window also needs empty storage.)
   Query results and statistics are unchanged. Rama cannot move data between PStates, so a module
   running earlier code cannot be updated in place: destroy it, launch this version and reload the
   data (Docker: `docker compose down -v`, then `up`; `docker compose run --rm deploy update` says
