@@ -29,8 +29,7 @@
   (boolean (and becoming-visible (not subj-existed))))
 
 (def predicate-stats-fields
-  "The $$predicate-stats fields a reader may select (with `submap`): the rest of
-   a row is the subindexed occurrence counters, which cannot be read whole."
+  "The $$predicate-stats fields the statistics queries read (with `submap`)."
   [:count :distinct-subjects :distinct-objects])
 
 (defn nil-or-zero?
@@ -207,16 +206,18 @@
   (declare-pstate mb $$posc {String (map-schema String (map-schema String (set-schema String {:subindex? true}) {:subindex? true}) {:subindex? true})})
   (declare-pstate mb $$ospc {String (map-schema String (map-schema String (set-schema String {:subindex? true}) {:subindex? true}) {:subindex? true})})
   (declare-pstate mb $$cspo {String (map-schema String (map-schema String (set-schema String {:subindex? true}) {:subindex? true}) {:subindex? true})})
-  ;; Per-predicate statistics for selectivity estimation, and the occurrence
-  ;; counters behind the distinct counts: subject/object -> number of quads
-  ;; with this predicate. A row is never read whole (it holds subindexed maps):
-  ;; read predicate-stats-fields with `submap`.
+  ;; Per-predicate statistics for selectivity estimation. The distinct counts
+  ;; follow the quad indexes: a subject counts for p while $$spoc has s -> p,
+  ;; an object while $$posc has p -> o. Each is changed by +1/-1 when that
+  ;; entry appears or disappears, decided in the same event as the index write,
+  ;; and applied without a floor, so the sum is exact whatever order the
+  ;; changes reach the predicate's task in. (No occurrence-counter PStates:
+  ;; nested in these rows they ran a 60,000-op bulk-load microbatch out of a
+  ;; 4 GB heap; as their own PStates they duplicated $$spoc and $$posc.)
   (declare-pstate mb $$predicate-stats {String (fixed-keys-schema
                                                 {:count Long
                                                  :distinct-subjects Long
-                                                 :distinct-objects Long
-                                                 :subjects (map-schema String Long {:subindex? true})
-                                                 :objects (map-schema String Long {:subindex? true})})})
+                                                 :distinct-objects Long})})
   ;; Global statistics for overall cardinality estimation (single partition on task 0)
   (declare-pstate mb $$global-stats (fixed-keys-schema
                                      {:total-triples Long
@@ -334,7 +335,10 @@
    about 2 s with the module's launch options and about 10 s on a module still
    running Rama's default flush settings, both measured on a laptop. Change it
    at runtime with a [:config {:commit-ops-per-microbatch n}] record
-   (core/set-indexer-option!); a bulk load applies about 2.5x faster at 60,000."
+   (core/set-indexer-option!). A microbatch holds its pending PState writes in
+   the worker's heap, so a larger budget also needs more memory: the 1M-triple
+   BSBM load took 116 s at 30,000 (live heap peak 2.7 GB) and 91 s at 60,000
+   (3.6 GB, close to the default 4 GB worker heap), on a laptop, Dec 2, 2026."
   10000)
 
 (defn commit-ops-budget [] commit-ops-per-microbatch)
@@ -479,12 +483,16 @@
           (local-transform> [(keypath *s *p) (if-path (pred empty?) NONE>)] $$spoc)
           (local-transform> [(keypath *s) (if-path (pred empty?) NONE>)] $$spoc)
           (local-select> [(keypath *s) (view some?)] $$spoc :> *subj-still-exists)
+          ;; s stops counting for p when its last p-triple is gone (same event as the delete)
+          (local-select> [(keypath *s *p) (view some?)] $$spoc :> *subj-keeps-pred)
 
           (|hash *p)
           (local-transform> [(keypath *p *o *s) (set-elem *c) NONE>] $$posc)
           (local-transform> [(keypath *p *o *s) (if-path (pred empty?) NONE>)] $$posc)
           (local-transform> [(keypath *p *o) (if-path (pred empty?) NONE>)] $$posc)
           (local-transform> [(keypath *p) (if-path (pred empty?) NONE>)] $$posc)
+          ;; o stops counting for p when its last p-triple is gone (same event as the delete)
+          (local-select> [(keypath *p *o) (view some?)] $$posc :> *pred-keeps-obj)
 
           (|hash *o)
           (local-transform> [(keypath *o *s *p) (set-elem *c) NONE>] $$ospc)
@@ -505,32 +513,13 @@
           (dec-floor-zero *cur-pred-count :> *next-pred-count)
           (local-transform> [(keypath *p :count) (termval *next-pred-count)] $$predicate-stats)
 
-          ;; Occurrence counters never store 0: a counter that reaches 0 is
-          ;; removed (with its emptied parent map), so "absent" is the only
-          ;; zero state and the add path's first-occurrence check sees it.
-          ;; Decrement distinct subjects only when last triple for (pred, subject) removed
-          (local-select> [(keypath *p :subjects *s)] $$predicate-stats :> *cur-subj-count)
-          (dec-floor-zero *cur-subj-count :> *next-subj-count)
-          (<<if (= *cur-subj-count 1)
-                (local-transform> [(keypath *p :distinct-subjects) (nil->val 0) (term dec-floor-zero)] $$predicate-stats)
-                (else>))
-          (<<if (zero? *next-subj-count)
-                (local-transform> [(keypath *p :subjects *s) NONE>] $$predicate-stats)
-                (local-transform> [(keypath *p :subjects) (if-path (pred empty?) NONE>)] $$predicate-stats)
-                (else>)
-                (local-transform> [(keypath *p :subjects *s) (termval *next-subj-count)] $$predicate-stats))
-
-          ;; Decrement distinct objects only when last triple for (pred, object) removed
-          (local-select> [(keypath *p :objects *o)] $$predicate-stats :> *cur-obj-count)
-          (dec-floor-zero *cur-obj-count :> *next-obj-count)
-          (<<if (= *cur-obj-count 1)
-                (local-transform> [(keypath *p :distinct-objects) (nil->val 0) (term dec-floor-zero)] $$predicate-stats)
-                (else>))
-          (<<if (zero? *next-obj-count)
-                (local-transform> [(keypath *p :objects *o) NONE>] $$predicate-stats)
-                (local-transform> [(keypath *p :objects) (if-path (pred empty?) NONE>)] $$predicate-stats)
-                (else>)
-                (local-transform> [(keypath *p :objects *o) (termval *next-obj-count)] $$predicate-stats))
+          ;; Distinct counts: -1 for each index entry this delete removed.
+          ;; No floor (see declare-rdf-index-pstates): the matching +1 may
+          ;; reach this task later within the microbatch.
+          (<<if (not *subj-keeps-pred)
+                (local-transform> [(keypath *p :distinct-subjects) (nil->val 0) (term dec)] $$predicate-stats))
+          (<<if (not *pred-keeps-obj)
+                (local-transform> [(keypath *p :distinct-objects) (nil->val 0) (term dec)] $$predicate-stats))
 
           (|global)
           (local-transform> [(keypath :total-triples) (nil->val 0) (term dec-floor-zero)] $$global-stats)
@@ -607,10 +596,23 @@
      ;; this same task: a brand-new subject means :total-subjects grows.
      (local-select> [(keypath *s) (view some?)] $$spoc :> *subj-existed)
      (new-subject? *becoming-visible *subj-existed :> *new-subject)
+     ;; Likewise s -> p and p -> o, for the predicate's distinct counts: each
+     ;; is read in the same event as the index write that may create it.
+     (local-select> [(keypath *s *p) (view some?)] $$spoc :> *subj-had-pred)
 
      ;; Update indices (idempotent - set semantics)
      (local-transform> [(keypath *s *p *o) NIL->SET NONE-ELEM (termval *c)] $$spoc)
-     (|hash *p) (local-transform> [(keypath *p *o *s) NIL->SET NONE-ELEM (termval *c)] $$posc)
+     (|hash *p)
+     (local-select> [(keypath *p *o) (view some?)] $$posc :> *pred-had-obj)
+     (local-transform> [(keypath *p *o *s) NIL->SET NONE-ELEM (termval *c)] $$posc)
+     ;; Distinct counts: +1 for each index entry this add created. Not gated
+     ;; on *becoming-visible: a duplicate add of the quad can reach this task
+     ;; first and create the $$posc entry, and the decision belongs to the
+     ;; event that created it.
+     (<<if (not *subj-had-pred)
+           (local-transform> [(keypath *p :distinct-subjects) (nil->val 0) (term inc)] $$predicate-stats))
+     (<<if (not *pred-had-obj)
+           (local-transform> [(keypath *p :distinct-objects) (nil->val 0) (term inc)] $$predicate-stats))
      (|hash *o) (local-transform> [(keypath *o *s *p) NIL->SET NONE-ELEM (termval *c)] $$ospc)
      (|hash *c) (local-transform> [(keypath *c *s *p) NIL->SET NONE-ELEM (termval *o)] $$cspo)
 
@@ -627,19 +629,6 @@
            (inc-or-init *prev-pred-count :> *next-pred-count)
            (local-transform> [(keypath *p :count) (termval *next-pred-count)] $$predicate-stats)
 
-           ;; Track distinct subjects: increment only when first triple for (pred, subject)
-           (local-select> [(keypath *p :subjects *s)] $$predicate-stats :> *prev-subj-count)
-           (inc-or-init *prev-subj-count :> *next-subj-count)
-           (local-transform> [(keypath *p :subjects *s) (termval *next-subj-count)] $$predicate-stats)
-           (<<if (nil-or-zero? *prev-subj-count)
-                 (local-transform> [(keypath *p :distinct-subjects) (nil->val 0) (term inc)] $$predicate-stats))
-
-           ;; Track distinct objects: increment only when first triple for (pred, object)
-           (local-select> [(keypath *p :objects *o)] $$predicate-stats :> *prev-obj-count)
-           (inc-or-init *prev-obj-count :> *next-obj-count)
-           (local-transform> [(keypath *p :objects *o) (termval *next-obj-count)] $$predicate-stats)
-           (<<if (nil-or-zero? *prev-obj-count)
-                 (local-transform> [(keypath *p :distinct-objects) (nil->val 0) (term inc)] $$predicate-stats))
 
            ;; Update global statistics (single global partition)
            (|global)

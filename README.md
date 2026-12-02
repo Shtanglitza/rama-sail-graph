@@ -194,7 +194,7 @@ The Rama Cluster UI is at http://localhost:8888. Ports are published on `127.0.0
 | `SPARQL_CORS_ORIGIN` | `*` | `--cors-origin` |
 | `SPARQL_BIND` | `0.0.0.0` | `--bind` inside the container. The port is published on `127.0.0.1` of the host, so the server is still reachable from your machine only. |
 | `SPARQL_MAX_BODY`, `SPARQL_MAX_CONCURRENT` | `10485760`, `32` | `--max-body`, `--max-concurrent` |
-| `SPARQL_SYNC_COMMITS` | `true` | SPARQL UPDATE returns once the change is visible to queries (`--sync-commits`), about 1 s per update on the Docker cluster (laptop, Dec 2, 2026). `false` returns as soon as the update is stored (about 10 ms), which suits bulk loads with no reads in between. |
+| `SPARQL_SYNC_COMMITS` | `true` | SPARQL UPDATE returns once the change is visible to queries (`--sync-commits`), about 0.3 s per update on the Docker cluster (one writer, otherwise idle laptop, Dec 2, 2026; more under concurrent writers). `false` returns as soon as the update is stored (about 10 ms), which suits bulk loads with no reads in between. |
 | `SPARQL_JAVA_OPTS` | `-Xss6m -Xmx3g` (`ipc`), `-Xss6m -Xmx1g` (cluster) | SPARQL server JVM options |
 | `RAMA_WORKER_JAVA_OPTS` | `-Xmx2g` | Rama worker JVM options, applied when the module is first deployed |
 | `RAMA_TASKS`, `RAMA_THREADS` | `4`, `2` | Module parallelism, applied when the module is first deployed |
@@ -220,7 +220,7 @@ The script writes through SPARQL UPDATE (with `--sync-commits`) and the Graph St
 | 1 worker (2 GB) | 1 writer, 20 rounds | 140 | 400 | 0 |
 | | 8 writers, 10 rounds each | 560 | 1,600 | 0 |
 
-As a control, with `SPARQL_SYNC_COMMITS=false` 70 of 90 reads missed. A second worker process barely changed write latency: medians in the 1-writer and 8-writer runs were 0.9–1.2 s per UPDATE with two workers and 0.9–1.1 s with one, and 1.8–3.2 s and 1.5–3.0 s per small Graph Store write. A multi-machine cluster has not been tested.
+As a control, with `SPARQL_SYNC_COMMITS=false` 70 of 90 reads missed. A second worker process barely changed write latency: in the 1-writer and 8-writer runs the median per UPDATE and per small Graph Store write stayed within the spread of the one-worker runs. (The laptop was busy during these runs, so their absolute times, about 1 s per UPDATE, overstate it; see `SPARQL_SYNC_COMMITS` above.) A multi-machine cluster has not been tested.
 
 **Logs.** `docker compose logs -f` shows every service. The conductor's and supervisor's lines carry the Rama log file they come from: `[worker-3001.log]` is the worker that runs the module (topology and query errors), `[supervisor.log]` and `[conductor.log]` the daemons. The files themselves are kept in the `conductor-logs` and `supervisor-logs` volumes (`/opt/rama/logs`). The SPARQL server logs warnings and errors; request counts and latencies are at `/metrics`.
 
@@ -283,7 +283,7 @@ For loading a file, use `rama-sail.bulk` instead of a SAIL transaction. A transa
 ;; => {:count 1005547, :time-ms ..., :triples-per-sec ..., :total-time-ms ...}
 
 ;; Apply faster for the duration of this load (store-wide while it runs, see below)
-(bulk/load-file! cluster module-name "data.nt" :commit-ops-per-microbatch 60000)
+(bulk/load-file! cluster module-name "data.nt" :commit-ops-per-microbatch 30000)
 
 ;; Or from any sequence of [s p o c] canonical term strings
 (bulk/load-quads! cluster module-name quads)
@@ -292,7 +292,7 @@ For loading a file, use `rama-sail.bulk` instead of a SAIL transaction. A transa
 Ingest speed is set by three things, which a profile of the indexer identified (it spends most of a load committing microbatches to disk, not indexing):
 
 - **Module launch options** (`core/indexer-launch-options`): 5,000 records per depot partition per microbatch and a PState flush batch of 100,000 paths, instead of Rama's defaults. They are applied when the module is first launched. A module that is *updated* keeps the options it was launched with: set `depot.microbatch.max.records` on `*triple-depot` and `topology.microbatch.pstate.flush.path.count` on the `indexer` topology with Rama's dynamic-option command or UI.
-- **The apply budget** for queued commits, `commit-ops-per-microbatch` (default 10,000). `(core/set-indexer-option! depot :commit-ops-per-microbatch n)` changes it at runtime, and `:commit-ops-per-microbatch` on a bulk load raises it for that load. One microbatch must finish well inside Rama's microbatch phase timeout, or it is retried forever, so raise it only on a cluster where you have measured how long a microbatch takes.
+- **The apply budget** for queued commits, `commit-ops-per-microbatch` (default 10,000). `(core/set-indexer-option! depot :commit-ops-per-microbatch n)` changes it at runtime, and `:commit-ops-per-microbatch` on a bulk load raises it for that load. One microbatch must finish well inside Rama's microbatch phase timeout, or it is retried forever, so raise it only on a cluster where you have measured how long a microbatch takes. A microbatch also holds its pending writes in the worker's heap: loading the 1M-triple BSBM dataset (Dec 2, 2026), the live heap of a worker with Rama's default 4 GB peaked at 2.7 GB with a budget of 30,000 (116 s) and at 3.6 GB with 60,000 (91 s). Above 30,000, give the workers more heap (`worker.child.opts`) first. The Docker setup gives its worker 2 GB (`RAMA_WORKER_JAVA_OPTS`), which was not measured under a bulk load: raise it before raising the budget there.
 - **Disk sync cost.** Every microbatch ends with RocksDB writes and fsyncs. The figures below are from a laptop running macOS, where fsync is slow.
 
 ### Triple Terms and Reified Triples (RDF 1.2 / SPARQL 1.2)
@@ -628,10 +628,11 @@ These benchmark results were recorded on this development machine:
 - CPU: 10 cores (4 performance, 6 efficiency)
 - Memory: 24 GB
 - OS: macOS 27.0
-- Runtime/config: Rama 1.9.0, single-node cluster, 6 GB client heap, 4 tasks, 2 threads, 1 worker
+- Runtime/config: Rama 1.10.0, single-node cluster, 6 GB client heap, 4 tasks, 2 threads, 1 worker
 - Benchmark settings: 50 iterations, 5 warmup
-- Method: each dataset is loaded into a fresh deployment with `rama-sail.bulk` (`:commit-ops-per-microbatch 60000`) and the loader waits until indexing has finished. The first run is discarded as warm-up, and each table is the run with the median query mix time out of 3 further runs
-- Loading: 59,328 triples in 9.4 seconds (about 6,300 triples/sec); the 1M load is measured separately below
+- Method: each dataset is loaded into a fresh deployment with `rama-sail.bulk` (`:commit-ops-per-microbatch 30000`) and the loader waits until indexing has finished. The first run is discarded as warm-up, and each table is the run with the median query mix time out of 3 further runs
+- Recorded Dec 2, 2026; the per-triple load rows below on Nov 12, 2026 (Rama 1.9.0)
+- Loading: 59,328 triples in 9.2 seconds (about 6,400 triples/sec); the 1M load is measured separately below
 
 Q8 and Q10 return 0 rows on these generated datasets and Q1 almost always does, so their timings measure empty queries.
 
@@ -639,41 +640,41 @@ Q8 and Q10 return 0 rows on these generated datasets and Q1 almost always does, 
 
 | Query | p50 (ms) | p95 (ms) | p99 (ms) | mean (ms) | Avg Results |
 |-------|----------|----------|----------|-----------|-------------|
-| Q1 | 2.74 | 5.10 | 83.78 | 4.74 | 0.1 |
-| Q2 | 5.99 | 7.15 | 19.62 | 6.42 | 3.1 |
-| Q3 | 3.25 | 4.71 | 104.26 | 5.52 | 1.2 |
-| Q4 | 2.50 | 2.93 | 3.16 | 2.53 | 1.1 |
-| Q5 | 6.15 | 6.77 | 105.95 | 8.25 | 3.3 |
-| Q7 | 2.38 | 3.40 | 103.86 | 4.59 | 6.6 |
-| Q8 | 1.76 | 5.96 | 84.39 | 4.22 | 0.0 |
-| Q10 | 2.13 | 45.98 | 102.68 | 7.09 | 0.0 |
-| Q11 | 0.88 | 1.29 | 101.34 | 3.68 | 5.0 |
-| QJ1 | 13.53 | 29.78 | 35.05 | 16.07 | 100.0 |
-| QJ2 | 2.58 | 3.19 | 102.55 | 5.27 | 12.0 |
-| QJ3 | 13.60 | 45.10 | 225.05 | 21.55 | 100.0 |
-| QJ4 | 4.58 | 6.13 | 73.64 | 6.55 | 100.0 |
+| Q1 | 3.14 | 5.04 | 6.51 | 3.34 | 0.0 |
+| Q2 | 6.12 | 7.45 | 20.76 | 6.55 | 3.0 |
+| Q3 | 2.88 | 6.42 | 84.32 | 4.73 | 1.2 |
+| Q4 | 2.66 | 4.09 | 103.30 | 6.77 | 1.0 |
+| Q5 | 6.65 | 84.89 | 114.83 | 14.00 | 3.2 |
+| Q7 | 2.63 | 9.60 | 104.22 | 5.07 | 7.0 |
+| Q8 | 2.14 | 6.69 | 102.45 | 5.08 | 0.0 |
+| Q10 | 2.30 | 4.47 | 104.45 | 6.48 | 0.0 |
+| Q11 | 1.19 | 1.55 | 1.78 | 1.23 | 5.0 |
+| QJ1 | 13.89 | 29.95 | 33.12 | 15.74 | 100.0 |
+| QJ2 | 2.34 | 3.15 | 17.12 | 2.69 | 12.0 |
+| QJ3 | 13.42 | 32.05 | 35.16 | 15.60 | 100.0 |
+| QJ4 | 4.35 | 5.43 | 46.63 | 5.30 | 100.0 |
 
-Query mix: 96 ms.
+Query mix: 93 ms.
 
 #### 59K Triples (1,000 products)
 
 | Query | p50 (ms) | p95 (ms) | p99 (ms) | mean (ms) | Avg Results |
 |-------|----------|----------|----------|-----------|-------------|
-| Q1 | 3.55 | 33.66 | 108.46 | 8.59 | 0.0 |
-| Q2 | 6.44 | 8.68 | 101.45 | 8.73 | 3.0 |
-| Q3 | 4.02 | 5.25 | 104.60 | 7.15 | 4.9 |
-| Q4 | 3.37 | 21.66 | 62.90 | 5.62 | 1.3 |
-| Q5 | 8.67 | 45.37 | 110.77 | 14.26 | 4.6 |
-| Q7 | 2.69 | 3.59 | 26.92 | 3.22 | 7.0 |
-| Q8 | 1.94 | 12.03 | 102.11 | 4.99 | 0.0 |
-| Q10 | 2.28 | 3.26 | 36.46 | 3.05 | 0.0 |
-| Q11 | 0.91 | 1.06 | 1.26 | 0.91 | 5.0 |
-| QJ1 | 17.93 | 46.68 | 62.03 | 21.09 | 100.0 |
-| QJ2 | 3.74 | 3.98 | 4.04 | 3.74 | 40.0 |
-| QJ3 | 14.87 | 18.66 | 57.00 | 16.82 | 100.0 |
-| QJ4 | 5.04 | 8.86 | 106.84 | 8.19 | 100.0 |
+| Q1 | 5.08 | 104.88 | 107.38 | 11.87 | 0.0 |
+| Q2 | 7.95 | 54.16 | 112.88 | 13.87 | 3.2 |
+| Q3 | 4.97 | 7.01 | 22.05 | 5.36 | 5.1 |
+| Q4 | 3.63 | 4.11 | 4.19 | 3.69 | 1.0 |
+| Q5 | 10.70 | 109.37 | 111.08 | 18.48 | 4.9 |
+| Q7 | 3.18 | 4.12 | 4.70 | 3.27 | 6.8 |
+| Q8 | 2.06 | 4.32 | 37.42 | 3.29 | 0.0 |
+| Q10 | 2.39 | 3.11 | 103.42 | 4.46 | 0.0 |
+| Q11 | 0.93 | 1.06 | 59.99 | 2.12 | 5.0 |
+| QJ1 | 18.42 | 55.61 | 79.77 | 22.89 | 100.0 |
+| QJ2 | 3.85 | 4.20 | 4.24 | 3.87 | 40.1 |
+| QJ3 | 15.21 | 27.97 | 50.64 | 17.12 | 100.0 |
+| QJ4 | 6.51 | 38.09 | 110.15 | 10.00 | 100.0 |
 
-Query mix: 106 ms.
+Query mix: 120 ms.
 
 #### 1M Triples (17,000 products)
 
@@ -681,41 +682,41 @@ Dataset generated with `:num-products 17000`.
 
 | Query | p50 (ms) | p95 (ms) | p99 (ms) | mean (ms) | Avg Results |
 |-------|----------|----------|----------|-----------|-------------|
-| Q1 | 6.05 | 75.52 | 107.34 | 12.85 | 0.0 |
-| Q2 | 7.41 | 12.73 | 86.70 | 9.32 | 3.0 |
-| Q3 | 6.26 | 85.27 | 107.52 | 14.75 | 10.0 |
-| Q4 | 5.53 | 57.15 | 77.16 | 9.79 | 0.7 |
-| Q5 | 17.91 | 47.65 | 119.41 | 23.45 | 5.0 |
-| Q7 | 5.28 | 8.64 | 26.65 | 6.04 | 6.0 |
-| Q8 | 1.94 | 2.43 | 34.19 | 2.62 | 0.0 |
-| Q10 | 4.62 | 22.44 | 80.42 | 8.01 | 0.0 |
-| Q11 | 0.93 | 1.38 | 77.93 | 3.63 | 5.0 |
-| QJ1 | 19.13 | 38.35 | 59.61 | 21.40 | 100.0 |
-| QJ2 | 8.48 | 14.60 | 96.53 | 11.07 | 50.0 |
-| QJ3 | 19.35 | 45.33 | 65.18 | 22.24 | 100.0 |
-| QJ4 | 6.00 | 10.15 | 68.86 | 8.12 | 100.0 |
+| Q1 | 5.35 | 7.77 | 8.65 | 5.60 | 0.0 |
+| Q2 | 6.67 | 12.96 | 53.74 | 7.99 | 3.3 |
+| Q3 | 8.49 | 75.93 | 140.81 | 16.03 | 10.0 |
+| Q4 | 5.43 | 5.91 | 105.93 | 7.41 | 0.6 |
+| Q5 | 15.97 | 40.37 | 118.44 | 18.81 | 5.0 |
+| Q7 | 5.26 | 8.21 | 42.44 | 6.19 | 15.0 |
+| Q8 | 2.16 | 102.18 | 103.83 | 8.75 | 0.0 |
+| Q10 | 4.59 | 42.47 | 105.40 | 8.19 | 0.0 |
+| Q11 | 1.02 | 75.68 | 101.79 | 6.57 | 5.0 |
+| QJ1 | 17.50 | 117.89 | 202.07 | 29.22 | 100.0 |
+| QJ2 | 8.12 | 9.53 | 73.25 | 9.56 | 50.0 |
+| QJ3 | 18.19 | 28.82 | 75.50 | 20.48 | 100.0 |
+| QJ4 | 7.15 | 16.02 | 65.28 | 9.11 | 100.0 |
 
-Query mix: 153 ms.
+Query mix: 154 ms.
 
 #### Scaling: p50 Comparison (6K → 59K → 1M)
 
 | Query | 6K p50 | 59K p50 | 1M p50 | 6K → 1M |
 |-------|--------|---------|--------|---------|
-| Q1 | 2.7 | 3.5 | 6.0 | 2.2x |
-| Q2 | 6.0 | 6.4 | 7.4 | 1.2x |
-| Q3 | 3.2 | 4.0 | 6.3 | 1.9x |
-| Q4 | 2.5 | 3.4 | 5.5 | 2.2x |
-| Q5 | 6.2 | 8.7 | 17.9 | 2.9x |
-| Q7 | 2.4 | 2.7 | 5.3 | 2.2x |
-| Q8 | 1.8 | 1.9 | 1.9 | 1.1x |
-| Q10 | 2.1 | 2.3 | 4.6 | 2.2x |
-| Q11 | 0.9 | 0.9 | 0.9 | 1.1x |
-| QJ1 | 13.5 | 17.9 | 19.1 | 1.4x |
-| QJ2 | 2.6 | 3.7 | 8.5 | 3.3x |
-| QJ3 | 13.6 | 14.9 | 19.4 | 1.4x |
-| QJ4 | 4.6 | 5.0 | 6.0 | 1.3x |
+| Q1 | 3.1 | 5.1 | 5.3 | 1.7x |
+| Q2 | 6.1 | 8.0 | 6.7 | 1.1x |
+| Q3 | 2.9 | 5.0 | 8.5 | 2.9x |
+| Q4 | 2.7 | 3.6 | 5.4 | 2.0x |
+| Q5 | 6.7 | 10.7 | 16.0 | 2.4x |
+| Q7 | 2.6 | 3.2 | 5.3 | 2.0x |
+| Q8 | 2.1 | 2.1 | 2.2 | 1.0x |
+| Q10 | 2.3 | 2.4 | 4.6 | 2.0x |
+| Q11 | 1.2 | 0.9 | 1.0 | 0.9x |
+| QJ1 | 13.9 | 18.4 | 17.5 | 1.3x |
+| QJ2 | 2.3 | 3.9 | 8.1 | 3.5x |
+| QJ3 | 13.4 | 15.2 | 18.2 | 1.4x |
+| QJ4 | 4.3 | 6.5 | 7.2 | 1.6x |
 
-For 167 times more data the query mix grows from 96 ms to 153 ms, and no query's p50 grows more than 3.3x. `ORDER BY ... LIMIT` and `DISTINCT ... LIMIT` over a large intermediate result still compute every row; none of these 13 queries is slow for that reason at this size.
+For 167 times more data the query mix grows from 93 ms to 154 ms, and no query's p50 grows more than 3.5x. `ORDER BY ... LIMIT` and `DISTINCT ... LIMIT` over a large intermediate result still compute every row; none of these 13 queries is slow for that reason at this size.
 
 #### Before Limited Scans and Lookups Instead of Scans
 
@@ -743,9 +744,10 @@ Query mix: 2.6-2.9 s before, 0.16-0.20 s after.
 
 | Path | Time | Rate |
 |------|------|------|
-| Per-triple depot appends, Rama's default microbatch options | 1,899 s | 530/s |
-| Per-triple depot appends, module launch options | 825 s | 1,218/s |
-| `rama-sail.bulk/load-file!` with `:commit-ops-per-microbatch 60000`, module launch options | 107 s | 9,378/s |
+| Per-triple depot appends, Rama's default microbatch options (Nov 12) | 1,899 s | 530/s |
+| Per-triple depot appends, module launch options (Nov 12) | 825 s | 1,218/s |
+| `rama-sail.bulk/load-file!` with `:commit-ops-per-microbatch 30000`, module launch options | 116 s | 8,700/s |
+| The same with `:commit-ops-per-microbatch 60000` (live heap peak 3.6 of the worker's 4 GB) | 91 s | 11,000/s |
 
 On-disk size after the bulk load: 1.8 GB. See [Bulk Loading](#bulk-loading) for what the options are. For scale: dedicated offline bulk loaders of mature single-machine stores report 100,000 to over 1,000,000 triples per second on server hardware; this is an online, replicated write path measured on a laptop.
 
