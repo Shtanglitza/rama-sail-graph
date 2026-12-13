@@ -29,6 +29,9 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   response timing reveals nothing about a guessed token.
 
 ### Added
+- **`:fallback :error`**, an option of `create-rama-sail`: a query that cannot run as a Rama plan throws
+  instead of falling back to RDF4J's evaluation, so tests and benchmarks notice it. The default,
+  `:rdf4j`, is unchanged.
 - **Docker: two workers on one host.** `docker-compose.two-workers.yml` adds a second supervisor and
   deploys the module on two worker processes (`RAMA_WORKERS`, new in the entrypoint, default 1; the
   deploy waits for that many supervisors). `docker/ryow-stress.py` writes through SPARQL UPDATE and
@@ -148,6 +151,15 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are shrunk to a minimal query. `RANDOM_QUERY_SEED` / `RANDOM_QUERY_COUNT` override the run.
 
 ### Changed
+- **`FILTER EXISTS`, `FILTER NOT EXISTS` and `MINUS` run in Rama** instead of falling back to RDF4J's
+  evaluation, which made one store round trip per row
+  ([#53](https://github.com/Shtanglitza/rama-sail-graph/issues/53)). They compile to a semi-join or
+  anti-join (new `semi-join` query topology, no new PState) that reads the inner pattern once, or only
+  for the keys of the left rows when there are few of them. **Update the module** to get
+  this: with one that lacks the topology, the SAIL logs a warning and evaluates these queries with
+  RDF4J as before. Some shapes still fall back, among them those where RDF4J departs from the SPARQL
+  spec, so that answers stay RDF4J's; the README lists them. An `EXISTS` with a single outer row
+  costs up to about 0.7 ms more than before.
 - **Breaking: the indexer keeps 13 PStates instead of 18; redeploy from empty storage.** Every
   microbatch pays a fixed cost per PState per task (mostly a disk sync) and RocksDB reserves disk per
   PState, so fewer PStates make every write path cheaper: one write took 27% less time to become
@@ -275,6 +287,11 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     IRIs and custom datatypes are a type error), as in SPARQL, RDF4J and Jena.
 
 ### Fixed
+- **Pre-bound variables (`setBinding`) are part of the result again.** A query prepared with
+  `setBinding("s", ...)` that ran as a Rama plan returned rows without `?s`, and `BIND`, `ORDER BY`
+  and aggregates over `?s` saw it unbound. The variable now has its value there, as in RDF4J's
+  MemoryStore. A `VALUES` table in the query that also sets the variable keeps its own values, as in
+  RDF4J.
 - **A `FILTER` before an `OPTIONAL` now sees the group's `VALUES`, as in RDF4J.** For
   `{ FILTER(isIRI(?a)) OPTIONAL { ... } VALUES ?a { ... } }`, RDF4J's parser places the filter below
   the join with `VALUES`, and RDF4J evaluates the `VALUES` table first, so the filter sees `?a`. The

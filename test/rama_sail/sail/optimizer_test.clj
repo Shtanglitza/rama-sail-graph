@@ -1134,3 +1134,133 @@
     (is (= 0.8 (opt/estimate-filter-selectivity {:type :is-triple})))
     (is (= 0.3 (opt/estimate-filter-selectivity {:type :langmatches})))
     (is (= 0.3 (opt/estimate-filter-selectivity {:type :unknown})))))
+
+;;; ---------------------------------------------------------------------------
+;;; EXISTS, NOT EXISTS, MINUS
+;;; ---------------------------------------------------------------------------
+
+(defn- plan-where [where]
+  (:sub-plan (parse-and-plan (str "PREFIX : <http://ex/> SELECT * WHERE { " where " }"))))
+
+(defn- unsupported? [where]
+  (try (plan-where where) false
+       (catch UnsupportedOperationException _ true)))
+
+(deftest test-exists-compiles-to-semi-join
+  (testing "EXISTS is a semi-join, NOT EXISTS an anti-join, on the shared variables"
+    (let [plan (plan-where "?s :v ?v FILTER NOT EXISTS { ?s :c ?c }")]
+      (is (= [:semi-join true ["?s"]] ((juxt :op :anti? :join-vars) plan)))
+      (is (= [:bgp :bgp] [(get-in plan [:left :op]) (get-in plan [:right :op])])))
+    (is (false? (:anti? (plan-where "?s :v ?v FILTER EXISTS { ?s :c ?c }")))))
+  (testing "a filter on an outer variable becomes the join's condition, others stay in the pattern"
+    (let [plan (plan-where "?s :v ?v FILTER NOT EXISTS { ?s :c ?c FILTER(?c > ?v && ?c > 1) }")]
+      (is (= :cmp (get-in plan [:condition :type])))
+      (is (= {:type :var :name "?v"} (get-in plan [:condition :right])))
+      (is (= [:filter :bgp] [(get-in plan [:right :op]) (get-in plan [:right :sub-plan :op])]))))
+  (testing "plain conditions run before the semi-join"
+    (let [plan (plan-where "?s :v ?v FILTER(NOT EXISTS { ?s :c ?c } && ?v > 1)")]
+      (is (= [:semi-join :filter] [(:op plan) (get-in plan [:left :op])]))))
+  (testing "a pattern without shared variables needs one solution"
+    (is (= [:slice 1] ((juxt :op :limit) (:right (plan-where "?s :v ?v FILTER EXISTS { ?x :c ?c }")))))))
+
+(deftest test-exists-shapes-left-to-rdf4j
+  (doseq [where ["?s :v ?v FILTER(?v > 1 || EXISTS { ?s :c ?c })"
+                 "?s :v ?v BIND(EXISTS { ?s :c ?c } AS ?e)"
+                 "?s :v ?v OPTIONAL { ?s :c ?c FILTER NOT EXISTS { ?c :d ?v } }"
+                 ;; the pattern uses an outer variable it does not bind itself
+                 "?s :v ?v FILTER NOT EXISTS { { ?s :c ?c FILTER(?c > ?v) } ?s :n ?n }"
+                 "?s :v ?v FILTER NOT EXISTS { ?p :n ?s FILTER NOT EXISTS { ?p :c ?v } }"
+                 "?s :v ?v FILTER NOT EXISTS { BIND(?v AS ?k) FILTER(?k = 1) }"
+                 "?s :v ?v FILTER NOT EXISTS { ?s :c ?c OPTIONAL { ?s :d ?v } }"
+                 "?s :v ?v FILTER NOT EXISTS { { SELECT ?c { ?s :c ?c } } }"
+                 "?s :v ?v FILTER NOT EXISTS { ?s :n* :a }"
+                 ;; parsed below the pattern that binds ?d
+                 "?s :v ?v FILTER NOT EXISTS { ?x :c ?d } OPTIONAL { ?s :l ?l } ?s :d ?d"
+                 "?s :v ?v FILTER NOT EXISTS { ?x :c ?d } OPTIONAL { ?s :l ?l } ?s :d ?d OPTIONAL { ?s :m ?m } ?s :n ?n"
+                 "?s :v ?v FILTER(?d > 1) MINUS { ?s :c ?c } ?s :d ?d"
+                 "?s :v ?v OPTIONAL { FILTER(?v > 1) ?s :l ?l MINUS { ?s :c ?c } }"
+                 ;; MINUS whose only shared variable may be unbound
+                 "?s :v ?v OPTIONAL { ?s :c ?c } MINUS { ?x :d ?c }"]]
+    (is (unsupported? where) where)))
+
+(deftest test-exists-before-optional
+  (testing "compiles when the later patterns bind nothing it uses"
+    (is (= :join (:op (plan-where "?s :v ?v FILTER NOT EXISTS { ?s :c ?c } OPTIONAL { ?s :l ?l } ?s :d ?d"))))
+    (is (= :semi-join (:op (plan-where "?s :v ?v FILTER NOT EXISTS { ?s :c ?c } OPTIONAL { ?s :l ?l }")))))
+  (testing "sees a VALUES table after it"
+    (is (= :semi-join (:op (plan-where "?s :v ?v FILTER NOT EXISTS { ?s :c ?c } OPTIONAL { ?s :l ?l } VALUES ?c { 1 }"))))))
+
+(deftest test-minus-compiles-to-anti-join
+  (is (= [:semi-join true ["?s"]] ((juxt :op :anti? :join-vars) (plan-where "?s :v ?v MINUS { ?s :c ?c }"))))
+  (testing "MINUS without shared variables removes nothing"
+    (is (= :bgp (:op (plan-where "?s :v ?v MINUS { ?x :c ?c }"))))
+    (is (= :bgp (:op (plan-where "?s :v 1 MINUS { ?x :v 1 }"))) "a shared constant is no shared variable"))
+  (testing "a MINUS filter does not see the outer row: the variable stays in the right side"
+    (let [plan (plan-where "?s :v ?v MINUS { ?s :c ?c FILTER(?c > ?v) }")]
+      (is (nil? (:condition plan)))
+      (is (= :filter (get-in plan [:right :op]))))))
+
+(deftest test-semi-join-optimization
+  (testing "filters above a semi-join move below it"
+    (let [plan (opt/optimize-plan (plan-where "?s :v ?v FILTER NOT EXISTS { ?s :c ?c } FILTER(?v > 1)"))]
+      (is (= [:semi-join :filter] [(:op plan) (get-in plan [:left :op])]))))
+  (testing "joins inside both sides are optimized"
+    (let [plan (opt/optimize-plan (plan-where "?s :v 1 . ?s :w ?w FILTER NOT EXISTS { ?s :c 1 . ?s :d ?d }"))]
+      (is (= [:batch-enrich :batch-enrich] [(get-in plan [:left :op]) (get-in plan [:right :op])]))))
+  (testing "?v = <iri> on the left is a point lookup"
+    (let [left #(:left (opt/optimize-plan (plan-where (str "?s :v ?v FILTER(" % ") FILTER NOT EXISTS { ?s :c ?c }"))))]
+      (doseq [f ["?s = :a" ":a = ?s" "sameTerm(?s, :a)"]]
+        (is (= {:op :bind :bindings [{:var "?s" :expr {:type :const :val "<http://ex/a>"}}]}
+               (select-keys (left f) [:op :bindings])) f)
+        (is (= ["<http://ex/a>" "?v"] ((juxt :s :o) (get-in (left f) [:sub-plan :pattern]))) f))
+      (is (= :filter (:op (left "?v = 1"))) "a literal may equal others")
+      (is (= :filter (:op (left "?s != :a"))))))
+  (testing "LIMIT tries a truncated left side first, and keeps the whole plan"
+    (let [plan (opt/optimize-plan (parse-and-plan "PREFIX : <http://ex/> SELECT * { ?s :v ?v FILTER NOT EXISTS { ?s :c ?c } } LIMIT 3"))]
+      (is (= :slice (:op plan)))
+      (is (= [12 96] (mapv #(get-in % [:sub-plan :left :result-limit]) (:attempts plan))))
+      (is (= :semi-join (get-in plan [:sub-plan :sub-plan :op])))
+      (is (nil? (get-in plan [:sub-plan :sub-plan :left :result-limit])))
+      (is (nil? (get-in plan [:sub-plan :sub-plan :right :result-limit]))))
+    (let [plan (opt/optimize-plan (parse-and-plan "PREFIX : <http://ex/> SELECT * { ?s a :T MINUS { ?s :c ?c } } LIMIT 3"))]
+      (is (= [:slice :type-lookup 12] ((juxt :op (comp :op :sub-plan) :limit) (get-in plan [:attempts 0 :sub-plan :left]))))))
+  (testing "the right side gets a chain of lookups from a join variable"
+    (let [lookup #(:lookup (opt/optimize-plan (plan-where (str "?s :v ?v FILTER NOT EXISTS { " % " }"))))
+          chain #(->> (:plan %) (iterate :sub-plan) (take-while some?) (mapv :op))]
+      (is (= [:batch-enrich :semi-join-keys] (chain (lookup "?s :c ?c"))))
+      (is (= [:filter :batch-enrich :semi-join-keys] (chain (lookup "?s :c 1"))) "constant object")
+      (is (true? (get-in (lookup "?x :c ?s") [:plan :by-object?])))
+      (is (= [:batch-enrich :batch-enrich :semi-join-keys] (chain (lookup "?x :d ?y . ?s :c ?x"))))
+      (is (nil? (lookup "{ ?s :c ?c } UNION { ?s :d ?c }")))
+      (testing "or, where no chain is possible, one plan per key"
+        (let [semi-join #(opt/optimize-plan (plan-where (str "?s :v ?v FILTER NOT EXISTS { " % " }")))
+              union (semi-join "{ ?s :c ?c } UNION { ?s :d ?c }")]
+          (is (= ["?s"] (keys (get-in union [:keyed :placeholders]))))
+          (is (pos? (get-in union [:keyed :max-keys])))
+          (is (= {:op :slice :limit 1} (select-keys (get-in union [:keyed :plan]) [:op :limit])) "one match decides")
+          (is (not= :slice (get-in (semi-join "?x ?p ?s . FILTER(?x != ?v)") [:keyed :plan :op]))
+              "unless a filter compares it with the row")
+          (is (nil? (:keyed (semi-join "?s :c ?c"))) "a chain of lookups is better")
+          (binding [opt/*global-stats* {:total-triples 1000000000}]
+            (is (= 5000 (get-in (semi-join "?x ?p ?s") [:keyed :max-keys])) "bounded on a large store"))
+          (binding [opt/*global-stats* {:total-triples 69}]
+            (is (nil? (:keyed (semi-join "?x ?p ?s"))) "a scan of a small store is cheaper"))))
+      (testing "used while the keys are few compared with the rows a scan reads"
+        (binding [opt/*predicate-stats* {"<http://ex/c>" {:count 70 :distinct-subjects 70 :distinct-objects 7}}]
+          (is (= 23 (:max-keys (lookup "?s :c ?c"))))
+          (is (= 3 (:max-keys (lookup "?s :c 1"))))
+          (is (= 0 (:max-keys (lookup "?s :unused ?c"))) "no triples: the scan is free"))))))
+
+(deftest test-initial-bindings-with-semi-join
+  (let [bindings (doto (org.eclipse.rdf4j.query.impl.MapBindingSet.)
+                   (.addBinding "s" (.createIRI (org.eclipse.rdf4j.model.impl.SimpleValueFactory/getInstance) "http://ex/a")))
+        plan (comp/apply-initial-bindings
+              (parse-and-plan "PREFIX : <http://ex/> SELECT ?s ?v { ?s :v ?v FILTER NOT EXISTS { ?s :c ?c FILTER(?c > ?v) } }")
+              bindings)
+        semi-join (get-in plan [:sub-plan :sub-plan])]
+    (testing "a substituted variable is constant on both sides and no longer a join key"
+      (is (= ["<http://ex/a>" "<http://ex/a>"]
+             [(get-in semi-join [:left :pattern :s]) (get-in semi-join [:right :pattern :s])]))
+      (is (= [] (:join-vars semi-join))))
+    (testing "and is bound again below the projection"
+      (is (= [:bind "?s"] [(get-in plan [:sub-plan :op]) (get-in plan [:sub-plan :bindings 0 :var])])))))

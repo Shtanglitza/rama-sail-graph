@@ -1,5 +1,6 @@
 (ns ^:no-doc rama-sail.query.helpers
   (:require [clojure.string :as str]
+            [clojure.walk :as walk]
             [rama-sail.query.expr :refer [eval-expr error error? evaluate-filter-cond
                                           terms-equal compare-terms order-key
                                           order-comparable?]]))
@@ -416,6 +417,59 @@
            bindings))
    base-bindings
    (sort-by :idx optional-indices)))
+
+;;; ---------------------------------------------------------------------------
+;;; Semi-Join Helpers (EXISTS, NOT EXISTS, MINUS)
+;;; ---------------------------------------------------------------------------
+
+(defn union-plans
+  "The plans a :union concatenates: its :left and :right, or any number of :plans
+   (made at run time by `semi-join-right-plan`, never by the compiler)."
+  [{:keys [left right plans]}]
+  (or plans [left right]))
+
+(defn- seed-lookup
+  "The chain of lookups `plan` with its :semi-join-keys leaf replaced by `rows`."
+  [plan rows]
+  (if (= :semi-join-keys (:op plan))
+    {:op :values :vars (:vars plan) :bindings rows}
+    (update plan :sub-plan seed-lookup rows)))
+
+(defn semi-join-right-plan
+  "The plan to run for the right side of a :semi-join once its left rows are
+   known: nothing for no rows; when the rows have at most :max-keys distinct
+   keys, the node's :lookup fed with those keys, or its :keyed plan once per key;
+   else (always in a plan that was not optimized) :right, which reads every match
+   of the pattern."
+  [{:keys [right lookup keyed]} left-results]
+  (cond
+    (empty? left-results) {:op :empty}
+    keyed (let [{:keys [placeholders plan max-keys]} keyed
+                ;; {placeholder value} per distinct key
+                ks (into #{} (map (fn [row] (into {} (map (fn [[v ph]] [ph (get row v)])) placeholders)))
+                         left-results)]
+            (if (and (<= (count ks) (or max-keys 0)) (every? #(every? some? (vals %)) ks))
+              {:op :union :plans (mapv #(walk/postwalk-replace % plan) ks)}
+              right))
+    (nil? lookup) right
+    :else (let [{:keys [key-var plan max-keys]} lookup
+                ks (into #{} (map #(get % key-var)) left-results)]
+            (if (and (<= (count ks) max-keys) (not (contains? ks nil)))
+              (seed-lookup plan (mapv #(hash-map key-var %) ks))
+              right))))
+
+(defn semi-join-rows
+  "The left rows that have (with `anti?`: that do not have) a compatible right
+   row for which `condition`, if any, holds on the two rows merged. Each left row
+   is kept or dropped as it is, so duplicates and order survive."
+  [left-results right-results join-vars condition anti?]
+  (let [hash-idx (build-hash-index right-results join-vars)
+        match? (fn [row]
+                 (some #(and (compatible-bindings? row %)
+                             (or (nil? condition)
+                                 (evaluate-filter-cond condition (merge % row))))
+                       (hash-index-candidates hash-idx row join-vars)))]
+    (into [] ((if anti? remove filter) match?) left-results)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; ORDER BY Helpers

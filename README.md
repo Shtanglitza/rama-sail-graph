@@ -384,6 +384,7 @@ A commit returns once its records are stored, before the indexer applies them. T
 | `find-triples` | Pattern matching across indices |
 | `find-bgp` | Basic Graph Pattern evaluation |
 | `join` / `left-join` | Hash join / left outer join |
+| `semi-join` | `FILTER EXISTS`, `FILTER NOT EXISTS` and `MINUS` |
 | `union` | UNION operator |
 | `filter` | Expression evaluation (distributed) |
 | `project` / `distinct` / `slice` | Projection, dedup, pagination |
@@ -429,9 +430,10 @@ RamaSail passes 41 of 41 tests in the RDF4J **RDFStoreTest** compliance suite (`
 
 | Supported | Falls Back To RDF4J Local Evaluation | Explicitly Unsupported / Not Yet Working |
 |-----------|--------------------------------------|------------------------------------------|
-| SELECT, ASK, DESCRIBE, CONSTRUCT | MINUS | SERVICE (federated queries) |
+| SELECT, ASK, DESCRIBE, CONSTRUCT | Some shapes of EXISTS, NOT EXISTS and MINUS (below) | SERVICE (federated queries) |
 | JOIN, LEFT JOIN (OPTIONAL), UNION | | |
 | FILTER (comparisons, logic, regex, IN) | | |
+| FILTER EXISTS, FILTER NOT EXISTS, MINUS | | |
 | GROUP BY, HAVING, aggregates | | |
 | ORDER BY, DISTINCT, REDUCED, LIMIT/OFFSET | | |
 | BIND, VALUES, COALESCE, IF | | |
@@ -442,7 +444,20 @@ RamaSail passes 41 of 41 tests in the RDF4J **RDFStoreTest** compliance suite (`
 | Triple terms (`<<( s p o )>>`), reified triples (`<< s p o >>`, `~ ?r`, `{| |}`) | | |
 | `isTRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `TRIPLE()` | | |
 
-Some unsupported operators are automatically handled by falling back to RDF4J's `DefaultEvaluationStrategy`, which evaluates locally via `getStatements`. This ensures correct results but without distributed execution benefits. `SERVICE` is a special case and is currently rejected explicitly rather than evaluated through fallback.
+Some unsupported operators are automatically handled by falling back to RDF4J's `DefaultEvaluationStrategy`, which evaluates locally via `getStatements`. This ensures correct results but without distributed execution benefits: it makes one store round trip per pattern and binding, so it can be many times slower. Each fallback logs a warning that names the reason and counts in `ramasail_queries_total{status="fallback"}`. To find them in tests or benchmarks, create the SAIL with `:fallback :error`: such a query then throws instead. `SERVICE` is a special case and is currently rejected explicitly rather than evaluated through fallback.
+
+**`EXISTS`, `NOT EXISTS` and `MINUS`** run in Rama as one semi-join or anti-join, so the inner pattern is evaluated once, not once per row. These shapes still fall back:
+
+- `EXISTS` that is not a condition of its own: under `||`, inside `BIND` or `IF`, or in an `OPTIONAL`'s `FILTER`. `FILTER(a && NOT EXISTS { ... })` is fine.
+- An `EXISTS` pattern that uses a variable of the outer row without binding it first, other than in a `FILTER` at its top level: in a nested `FILTER`, a `BIND`, an `OPTIONAL`, a subquery or a property path.
+- `MINUS` when every variable the two sides share may be unbound, for example because only an `OPTIONAL` binds it.
+- A `FILTER EXISTS` written before an `OPTIONAL`, or any `FILTER` written before a `MINUS`, when a pattern further down the group binds a variable the filter uses. Writing filters at the end of the group avoids it.
+
+In a few shapes RDF4J itself departs from the SPARQL spec. RamaSail leaves these `EXISTS` and `MINUS` shapes to RDF4J too, so the answer is RDF4J's, inside and outside a transaction. The rest of the query is not checked this way: where a Rama plan already follows the spec and RDF4J does not (an `OPTIONAL` over a subquery, for example), a query now gets the same answer with an `EXISTS` or `MINUS` added as without one.
+
+- `MINUS` when a pattern after it, or outside its group, binds a variable its right side uses (`{ ?s :p ?o MINUS { ?s :q ?z } ?x :r ?z }`); `MINUS` with nothing before it in its group; and, when joined with other patterns, `MINUS` whose sides share no variable.
+- `EXISTS` with `sameTerm`, or `=` with an IRI, on a variable only the outer row binds (`FILTER NOT EXISTS { ?c :r 3 FILTER(?b = :x) }`), or with a one-row `VALUES` of an outer variable.
+- `EXISTS` in a nested group that uses a variable bound only outside that group, or on a variable that one of the joined patterns may leave unbound (`VALUES` with `UNDEF`, `OPTIONAL`, `UNION`).
 
 **A triple stored in several graphs** matches a pattern outside `GRAPH` once per graph that holds
 it, as in RDF4J's MemoryStore and NativeStore: with `:a :p :b` in the default graph and in `:g`,
@@ -762,11 +777,13 @@ The following optimizations are applied automatically during query planning:
 - **Self-join optimization**: Detects same-predicate joins with inequality filters and uses group-and-pair generation instead of Cartesian product
 - **Colocated subject joins**: Exploits subject hash partitioning for partition-local joins
 - **Batch property enrichment**: Replaces a hash join on a property with a batched lookup keyed by the other input's bindings, by subject or, when the other input binds the object, by object. It applies on either side of a join, when the input is no larger than the property, and to `OPTIONAL` property patterns with no filter. A filter on the property's values is applied after the lookup, so `?s :price ?p FILTER(?p < 100)` joined with a few subjects reads their prices instead of scanning every price
+- **Keyed semi-joins**: The right side of `EXISTS`, `NOT EXISTS` or `MINUS` is looked up by key when the left side has few rows (in one batch for joined property patterns, otherwise one parallel sub-query per key), and scanned once otherwise. The choice is made while the query runs, from the actual number of left rows. A filter `?v = <iri>` on the left side becomes a point lookup
 - **Materialized type views**: Pre-computed indices for `rdf:type` pattern lookups
 
 ## Known Limitations
 
-- **Query fallback**: Some unsupported SPARQL operators fall back to RDF4J's local evaluation strategy, which may not scale for large datasets; `SERVICE` is explicitly unsupported
+- **Query fallback**: Some unsupported SPARQL operators (including some shapes of `EXISTS` and `MINUS`) fall back to RDF4J's local evaluation strategy, which may not scale for large datasets; `:fallback :error` makes such queries throw instead. `SERVICE` is explicitly unsupported
+- **`EXISTS` over many rows with an unselective pattern**: with more than 5,000 different keys on the left, a right side that is not a join of property patterns (for example `FILTER NOT EXISTS { ?x ?any ?s }`) is read whole: with a variable predicate, that is every triple in the store
 - **Triple terms with variables are filtered, not indexed**: a constant triple term is an index lookup, but `<< ?s :p ?o >>` reads every triple term in that position (every `rdf:reifies` statement, or every object of the pattern) and filters by its parts, unless another pattern in the query is more selective
 - **Numeric and boolean literals are stored in canonical form**: `"1.0"^^xsd:decimal` reads back as `"1"^^xsd:decimal`, `"1e0"^^xsd:double` as `"1.0"^^xsd:double`, `"TRUE"^^xsd:boolean` as `"true"^^xsd:boolean`. The value is kept, the lexical form is not, so equal values match each other in queries, but a graph read back is not always identical to the one loaded
 - **Language tags match case-sensitively in graph patterns**: a pattern with `"abc"@EN` does not find a stored `"abc"@en` (RDF treats the two as the same literal). Filters with `=` and `LANGMATCHES` compare tags case-insensitively. The bulk loader stores tags as written

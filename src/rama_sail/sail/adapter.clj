@@ -437,12 +437,14 @@
 (defn- create-connection [parent-sail ipc triple-depot query-qt list-contexts-qt count-statements-qt
                           ns-depot get-ns-qt list-ns-qt
                           get-all-stats-qt get-global-stats-qt
-                          timeout-ms sync-config write-config]
+                          timeout-ms sync-config write-config fallback semi-joins?]
   ;; Transaction buffers - operations are buffered until commit
   ;; sync-config: nil, or {:mode :record-count|:applied :module-name "..." :timeout-ms n
   ;;               :pending-clears-qt query-or-nil}
   ;; write-config: {:pending-commits-qt query-or-nil :chunk-size n}; the query exists
   ;; only on a module that accepts :commit records (see commit-depot-records)
+  ;; fallback: :rdf4j or :error (see create-rama-sail)
+  ;; semi-joins?: the module can run :semi-join plans (EXISTS, MINUS)
   ;; Statistics are fetched lazily on first query and cached for connection lifetime
   (let [pending-ops (atom [])  ;; Vector of [:add quad] or [:del quad] or [:clear-context quad]
         last-visible (atom nil) ;; see commit-visible?
@@ -544,7 +546,12 @@
 
       (evaluateInternal [^TupleExpr tuple-expr ^Dataset dataset ^BindingSet bindings include-inferred]
         ;; Helper to use RDF4J fallback strategy (goes through getStatementsInternal)
-        (letfn [(use-fallback-strategy []
+        (letfn [(reject-fallback! [reason]
+                  (when (= :error fallback)
+                    (throw (QueryEvaluationException.
+                            (str "Query cannot run as a Rama plan and the SAIL was created with :fallback :error - "
+                                 reason)))))
+                (use-fallback-strategy []
                   ;; Evaluate a copy, as RDF4J's own SAIL connections do: the
                   ;; strategy rewrites the tree (Vars to constants), and the
                   ;; parser builds some nodes (StrLangDir, ...) on immutable lists.
@@ -588,6 +595,8 @@
                        (or (seq (.getDefaultGraphs dataset))
                            (seq (.getNamedGraphs dataset)))))
             (do
+              (when (empty? @pending-ops)
+                (reject-fallback! "FROM / FROM NAMED dataset"))
               (log/debug "Using fallback strategy due to"
                          (if (seq @pending-ops) "pending ops" "FROM/FROM NAMED dataset"))
               (metrics/with-fallback-timing
@@ -613,6 +622,9 @@
                                                 plan-with-bindings (if (.isEmpty bindings)
                                                                      plan
                                                                      (apply-initial-bindings plan bindings))]
+                                            (when (and (not semi-joins?) (pos? (opt/count-ops plan :semi-join)))
+                                              (throw (UnsupportedOperationException.
+                                                      "the module predates EXISTS and MINUS plans; update the module")))
                                             ;; Apply optimizations: filter pushdown and join reordering
                                             (optimize-plan plan-with-bindings)))))
                         plan (try
@@ -638,6 +650,7 @@
                       (->counted-closeable-iteration binding-sets)))
 
                   (catch UnsupportedOperationException e
+                    (reject-fallback! (.getMessage e))
                     ;; Fallback to RDF4J standard strategy for unsupported operators
                     (log/warn "Falling back to RDF4J evaluation strategy -" (.getMessage e))
                     (log/debug "Unsupported tuple expression:" (.getSimpleName (class tuple-expr)))
@@ -1074,21 +1087,31 @@
      :commit-chunk-size - Most ops per :commit depot record (default 5000). A
                          commit up to this size is one record, appended
                          all-or-nothing; a larger one is split.
+     :fallback         - What to do with a query that cannot run as a Rama plan (an
+                         unsupported operator, or FROM / FROM NAMED):
+                           :rdf4j - evaluate it with RDF4J, one store round trip per
+                                    pattern and binding (default)
+                           :error - throw QueryEvaluationException, so that tests
+                                    and benchmarks notice it
+                         A transaction with uncommitted changes always reads
+                         through RDF4J's evaluation, to see its own writes.
    A commit is sent as :commit records when the module has the
    \"pending-commit-count\" query topology, and as one record per op otherwise
    (a module that predates commit records would drop them)."
   ([ipc module-name]
    (create-rama-sail ipc module-name {}))
-  ([ipc module-name {:keys [query-timeout-ms sync-commits sync-timeout-ms commit-chunk-size]
+  ([ipc module-name {:keys [query-timeout-ms sync-commits sync-timeout-ms commit-chunk-size fallback]
                      :or {query-timeout-ms DEFAULT-QUERY-TIMEOUT-MS
                           sync-commits false
-                          commit-chunk-size DEFAULT-COMMIT-CHUNK-SIZE}}]
+                          commit-chunk-size DEFAULT-COMMIT-CHUNK-SIZE
+                          fallback :rdf4j}}]
    {:pre [(some? ipc)
           (contains? #{false nil true :applied :record-count} sync-commits)
           (or (nil? sync-timeout-ms) (and (number? sync-timeout-ms) (pos? sync-timeout-ms)))
           (and (string? module-name) (not (str/blank? module-name)))
           (and (number? query-timeout-ms) (pos? query-timeout-ms))
-          (pos-int? commit-chunk-size)]}
+          (pos-int? commit-chunk-size)
+          (contains? #{:rdf4j :error} fallback)]}
    (let [sync-mode (case sync-commits
                      (false nil) nil
                      true (if (instance? InProcessCluster ipc) :record-count :applied)
@@ -1119,7 +1142,13 @@
                                                 (catch Exception _ nil))})
          write-config {:pending-commits-qt (try (rama/foreign-query ipc module-name "pending-commit-count")
                                                 (catch Exception _ nil))
-                       :chunk-size commit-chunk-size}]
+                       :chunk-size commit-chunk-size}
+         ;; an older module would answer a :semi-join plan with no rows
+         semi-joins? (try (some? (rama/foreign-query ipc module-name "semi-join"))
+                          (catch Exception _ false))]
+     (when-not semi-joins?
+       (log/warn "Module" module-name "cannot run EXISTS and MINUS; evaluating them with RDF4J,"
+                 "one round trip per row. Update the module."))
      (when-not (:pending-commits-qt write-config)
        (log/warn "Module" module-name "does not accept :commit records; committing one depot"
                  "record per op (not atomic, one round trip per op). Update the module."))
@@ -1129,7 +1158,7 @@
          (create-connection this ipc depot qt list-contexts-qt count-statements-qt
                             ns-depot get-ns-qt list-ns-qt
                             get-all-stats-qt get-global-stats-qt
-                            query-timeout-ms sync-config write-config))
+                            query-timeout-ms sync-config write-config fallback semi-joins?))
        (isWritable [] true)
        ;; begin() with a stronger level (SNAPSHOT_READ, SNAPSHOT, SERIALIZABLE)
        ;; now fails instead of silently running with weaker guarantees.

@@ -2,15 +2,19 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [rama-sail.sail.serialization :refer [val->str]]
-            [rama-sail.sail.optimization :refer [is-variable? estimate-plan-cardinality]])
-  (:import [org.eclipse.rdf4j.query.algebra And ArbitraryLengthPath BindingSetAssignment Compare Compare$CompareOp Distinct EmptySet Reduced Filter LeftJoin Not Or TupleExpr StatementPattern Join Projection SingletonSet Union ValueConstant ValueExpr Var QueryRoot Slice ZeroLengthPath
+            [rama-sail.sail.optimization :refer [is-variable? estimate-plan-cardinality get-plan-vars always-bound-vars]])
+  (:import [org.eclipse.rdf4j.query.algebra And ArbitraryLengthPath BindingSetAssignment Compare Compare$CompareOp Difference Distinct EmptySet Exists Reduced Filter LeftJoin Not Or TupleExpr StatementPattern Join Projection SingletonSet Union ValueConstant ValueExpr Var QueryRoot Slice ZeroLengthPath
             Extension ExtensionElem MathExpr MathExpr$MathOp Str Coalesce Bound FunctionCall
             Order OrderElem
             Group GroupElem Count Sum Avg Min Max
             If Regex In ListMemberOperator IsURI IsBNode IsLiteral IsNumeric Lang LangMatches Datatype SameTerm
             TripleRef ValueExprTripleRef StatementPattern$Scope
-            IsTriple TripleComponent TripleComponent$Role]
-           [org.eclipse.rdf4j.query BindingSet]))
+            IsTriple TripleComponent TripleComponent$Role
+            QueryModelNode]
+           [org.eclipse.rdf4j.query.algebra.helpers AbstractQueryModelVisitor]
+           [org.eclipse.rdf4j.query BindingSet]
+           [org.eclipse.rdf4j.model IRI]
+           [org.eclipse.rdf4j.model.impl BooleanLiteral]))
 
 ;;; -----------------------------------------------------------------------------
 ;;; Query Planner - Plan Compilation
@@ -43,8 +47,9 @@
   [binding-names]
   (vec (map #(str "?" %) binding-names)))
 
-;; Forward declaration for value-expr->plan (used by LeftJoin for condition)
-(declare value-expr->plan)
+;; Forward declarations: value-expr->plan (used by LeftJoin for its condition) and
+;; compile-filter (used by Join for a FILTER joined with VALUES)
+(declare value-expr->plan compile-filter keyed-right reject-early-filter! reject-outer-bindings!)
 
 (defmulti tuple-expr->plan (fn [^TupleExpr expr] (class expr)))
 
@@ -129,6 +134,8 @@
     expr))
 
 (defn- compile-join [^TupleExpr left ^TupleExpr right]
+  (reject-early-filter! left right)
+  (reject-outer-bindings! left right)
   (let [left-plan (tuple-expr->plan left)
         right-plan (tuple-expr->plan right)
         join-vars (compute-join-vars left right)
@@ -161,12 +168,14 @@
         lf (when (instance? BindingSetAssignment right) (group-filter left))
         rf (when (instance? BindingSetAssignment left) (group-filter right))]
     (if-let [^Filter f (or lf rf)]
-      {:op :filter
-       :sub-plan (compile-join (if lf (.getArg f) left) (if rf (.getArg f) right))
-       :expr (value-expr->plan (.getCondition f))}
+      (let [left (if lf (.getArg f) left)
+            right (if rf (.getArg f) right)]
+        (compile-filter (compile-join left right) [left right] (.getCondition f)))
       (compile-join left right))))
 
 (defmethod tuple-expr->plan LeftJoin [^LeftJoin j]
+  (reject-early-filter! (.getLeftArg j) (.getRightArg j))
+  (reject-outer-bindings! (.getLeftArg j) (.getRightArg j))
   (cond-> {:op :left-join
            :left (tuple-expr->plan (.getLeftArg j))
            :right (tuple-expr->plan (.getRightArg j))
@@ -497,10 +506,349 @@
 
 ;;; --- Additional tuple-expr->plan methods (require value-expr->plan) ---
 
+;;; --- FILTER, EXISTS / NOT EXISTS, MINUS ---
+;;;
+;;; `FILTER EXISTS { P }` becomes a :semi-join of the filtered pattern with P,
+;;; `FILTER NOT EXISTS { P }` and `MINUS { P }` an anti-join (:anti? true): P runs
+;;; once, instead of once per row as in RDF4J's evaluation.
+;;;
+;;; EXISTS evaluates P with the outer row's values substituted into it. Joining
+;;; the outer rows with P's own solutions is the same thing only where P uses an
+;;; outer variable after binding it itself (`substitution-safe?`). A FILTER at the
+;;; top of P may use any outer variable: it becomes the join's :condition, which
+;;; sees both rows, like an OPTIONAL's. Everything else still falls back.
+
+(defn- named-vars
+  "The set of `names` without RDF4J's names for constants."
+  [names]
+  (into #{} (remove #(str/starts-with? % "_const_")) names))
+
+(defn- all-binding-names [exprs]
+  (named-vars (mapcat #(.getBindingNames ^TupleExpr %) exprs)))
+
+(defn- always-bound-names
+  "Names `expr` binds in every solution. Like RDF4J's getAssuredBindingNames, which
+   also counts a variable that is UNDEF in some row of a VALUES table, or that a
+   subquery projects but may leave unbound."
+  [^TupleExpr expr]
+  (condp instance? expr
+    BindingSetAssignment (into #{}
+                               (filter (fn [^String n] (every? #(some? (.getValue ^BindingSet % n))
+                                                               (.getBindingSets ^BindingSetAssignment expr))))
+                               (.getBindingNames expr))
+    Join (set/union (always-bound-names (.getLeftArg ^Join expr)) (always-bound-names (.getRightArg ^Join expr)))
+    LeftJoin (always-bound-names (.getLeftArg ^LeftJoin expr))
+    Difference (always-bound-names (.getLeftArg ^Difference expr))
+    Union (set/intersection (always-bound-names (.getLeftArg ^Union expr)) (always-bound-names (.getRightArg ^Union expr)))
+    Projection (set/intersection (set (.getBindingNames expr)) (always-bound-names (.getArg ^Projection expr)))
+    Extension (set/union (always-bound-names (.getArg ^Extension expr))
+                         (set/difference (set (.getAssuredBindingNames expr))
+                                         (set (.getBindingNames (.getArg ^Extension expr)))))
+    Filter (always-bound-names (.getArg ^Filter expr))
+    Distinct (always-bound-names (.getArg ^Distinct expr))
+    Reduced (always-bound-names (.getArg ^Reduced expr))
+    Order (always-bound-names (.getArg ^Order expr))
+    Slice (always-bound-names (.getArg ^Slice expr))
+    (set (.getAssuredBindingNames expr))))
+
+(defn- assured-binding-names [exprs]
+  (named-vars (mapcat always-bound-names exprs)))
+
+(defn- mentioned-vars
+  "Names of all variables used anywhere under `node`, subqueries included."
+  [^QueryModelNode node]
+  (let [names (volatile! #{})]
+    (.visit node (proxy [AbstractQueryModelVisitor] []
+                   (meetNode [^QueryModelNode n]
+                     (cond
+                       (instance? Var n) (when-not (.hasValue ^Var n)
+                                           (vswap! names conj (.getName ^Var n)))
+                       (instance? TupleExpr n) (vswap! names into (.getBindingNames ^TupleExpr n)))
+                     (.visitChildren n this))))
+    (named-vars @names)))
+
+(defn- nodes
+  "All nodes under `root` (included) that are a `cls`."
+  [cls ^QueryModelNode root]
+  (let [found (volatile! [])]
+    (.visit root (proxy [AbstractQueryModelVisitor] []
+                   (meetNode [^QueryModelNode n]
+                     (when (instance? cls n) (vswap! found conj n))
+                     (.visitChildren n this))))
+    @found))
+
+(defn- substitution-safe?
+  "True when evaluating `expr` by itself and joining the result with a row over
+   the variables `outer` finds a match exactly when evaluating it with that
+   row's values substituted does. Operators not listed are safe only when they
+   use no outer variable."
+  [^TupleExpr expr outer]
+  (let [;; the outer variables among `names` that `arg` does not always bind
+        unbound (fn [names arg]
+                  (set/difference (set/intersection names outer) (assured-binding-names [arg])))]
+    (condp instance? expr
+      StatementPattern true
+      BindingSetAssignment true
+      Join (and (substitution-safe? (.getLeftArg ^Join expr) outer)
+                (substitution-safe? (.getRightArg ^Join expr) outer))
+      Union (and (substitution-safe? (.getLeftArg ^Union expr) outer)
+                 (substitution-safe? (.getRightArg ^Union expr) outer))
+      Filter (and (substitution-safe? (.getArg ^Filter expr) outer)
+                  (empty? (unbound (mentioned-vars (.getCondition ^Filter expr)) (.getArg ^Filter expr))))
+      ;; A BIND must not target an outer variable, except as triple-refs binds a
+      ;; triple term's parts: ?v := IF(BOUND(?v), ?v, part), reported as always
+      ;; bound and checked against the part by a filter above.
+      Extension (and (substitution-safe? (.getArg ^Extension expr) outer)
+                     (empty? (unbound (into #{} (map #(.getName ^ExtensionElem %)) (.getElements ^Extension expr))
+                                      expr))
+                     (every? (fn [^ExtensionElem elem]
+                               (empty? (disj (unbound (mentioned-vars (.getExpr elem)) (.getArg ^Extension expr))
+                                             (.getName elem))))
+                             (.getElements ^Extension expr)))
+      (empty? (set/intersection (mentioned-vars expr) outer)))))
+
+(defn- conjuncts
+  "The conditions ANDed together in `condition`."
+  [^ValueExpr condition]
+  (if (instance? And condition)
+    (into (conjuncts (.getLeftArg ^And condition)) (conjuncts (.getRightArg ^And condition)))
+    [condition]))
+
+(defn- exists-test
+  "{:pattern TupleExpr :anti? bool} when `condition` is EXISTS or NOT EXISTS, else nil."
+  [^ValueExpr condition]
+  (condp instance? condition
+    Exists {:pattern (.getSubQuery ^Exists condition) :anti? false}
+    Not (some-> (exists-test (.getArg ^Not condition)) (update :anti? not))
+    nil))
+
+(defn- has-minus?
+  "True when the group pattern `expr` holds a MINUS, not counting subgroups."
+  [expr]
+  (condp instance? expr
+    Difference true
+    Filter (has-minus? (.getArg ^Filter expr))
+    Extension (has-minus? (.getArg ^Extension expr))
+    Join (or (has-minus? (.getLeftArg ^Join expr)) (has-minus? (.getRightArg ^Join expr)))
+    LeftJoin (has-minus? (.getLeftArg ^LeftJoin expr))
+    false))
+
+(defn- early-filter?
+  "True when `side`, joined with `other`, holds a FILTER of the same group that
+   uses a variable only `other` is sure to bind, and that is an EXISTS or comes
+   with a MINUS."
+  [^TupleExpr side ^TupleExpr other]
+  (letfn [(uses-late-var? [^Filter f minus?]
+            (let [late (set/difference (all-binding-names [other]) (assured-binding-names [(.getArg f)]))]
+              (some #(when-let [node (if-let [test (exists-test %)] (:pattern test) (when minus? %))]
+                       (seq (set/intersection (mentioned-vars node) late)))
+                    (conjuncts (.getCondition f)))))
+          (early? [^TupleExpr expr minus?]
+            (condp instance? expr
+              Filter (and (group-filter expr)
+                          (or (uses-late-var? expr (or minus? (has-minus? (.getArg ^Filter expr))))
+                              (early? (.getArg ^Filter expr) minus?)))
+              Difference (early? (.getLeftArg ^Difference expr) true)
+              Extension (early? (.getArg ^Extension expr) minus?)
+              Join (or (early? (.getLeftArg ^Join expr) minus?) (early? (.getRightArg ^Join expr) minus?))
+              LeftJoin (or (early? (.getLeftArg ^LeftJoin expr) minus?) (early? (.getRightArg ^LeftJoin expr) minus?))
+              false))]
+    (early? side false)))
+
+(defn- late-minus?
+  "True when `side`, joined with `other`, holds a MINUS whose right side uses a
+   variable that its left side may leave unbound and `other` binds, or whose
+   sides have no variable in common but for the ones `other` binds."
+  [side other]
+  (let [others (all-binding-names [other])]
+    (some (fn [^Difference d]
+            (let [left (.getLeftArg d)
+                  right (.getRightArg d)]
+              (or (seq (set/intersection (set/difference (mentioned-vars right)
+                                                         (assured-binding-names [left]))
+                                         others))
+                  (and (seq others)
+                       (empty? (set/intersection (all-binding-names [left])
+                                                 (all-binding-names [right])))))))
+          (nodes Difference side))))
+
+(defn- late-exists?
+  "True when `side`, joined with `other`, holds an EXISTS filter that uses a
+   variable its own group may leave unbound and `other` binds."
+  [side other]
+  (let [others (all-binding-names [other])]
+    (some (fn [^Filter f]
+            (and (seq (nodes Exists (.getCondition f)))
+                 (seq (set/intersection (set/difference (mentioned-vars (.getCondition f))
+                                                        (assured-binding-names [(.getArg f)]))
+                                        others))))
+          (nodes Filter side))))
+
+(defn- partly-bound-join?
+  "True when one of `vars` joins two parts of `args` and one of those may leave it
+   unbound (VALUES with UNDEF, OPTIONAL, UNION). RDF4J moves a filter on it down
+   to that part and tests it there, before the other part binds it."
+  [args vars]
+  (let [partly? (fn [side other]
+                  (seq (set/intersection vars
+                                         (all-binding-names [other])
+                                         (set/difference (all-binding-names [side])
+                                                         (assured-binding-names [side])))))]
+    (or (some (fn [[i j]] (partly? (nth args i) (nth args j)))
+              (for [i (range (count args)) j (range (count args)) :when (not= i j)] [i j]))
+        (some (fn [arg]
+                (or (some (fn [^Join j]
+                            (or (partly? (.getLeftArg j) (.getRightArg j))
+                                (partly? (.getRightArg j) (.getLeftArg j))))
+                          (nodes Join arg))
+                    (some (fn [^LeftJoin j] (partly? (.getLeftArg j) (.getRightArg j)))
+                          (nodes LeftJoin arg))))
+              args))))
+
+(defn- reject-outer-bindings!
+  "RDF4J passes a join's bindings into a nested MINUS or EXISTS, so variables bound
+   outside its group decide its answer. SPARQL looks only at the group itself.
+   We keep RDF4J's answers (README, \"RDF4J SAIL Compliance\")."
+  [left right]
+  (when (or (late-minus? left right) (late-minus? right left))
+    (throw (UnsupportedOperationException.
+            "RamaSail leaves MINUS that depends on a variable bound outside its group to RDF4J")))
+  (when (or (late-exists? left right) (late-exists? right left))
+    (throw (UnsupportedOperationException.
+            "RamaSail leaves EXISTS that uses a variable bound outside its group to RDF4J"))))
+
+(defn- rdf4j-ignores-outer?
+  "True when RDF4J answers EXISTS differently from a join with the outer row, for
+   which SPARQL asks: it takes sameTerm, and = with an IRI, on a variable the
+   pattern does not bind (`own-vars`) for false, and does not compare a VALUES
+   table of one row with the `outer` variables. We keep RDF4J's answers."
+  [^TupleExpr pattern conditions own-vars outer]
+  (let [foreign? (fn [node] (seq (set/difference (mentioned-vars node) own-vars)))
+        iri? (fn [e] (and (instance? ValueConstant e) (instance? IRI (.getValue ^ValueConstant e))))]
+    (or (some (fn [condition]
+                (or (some foreign? (nodes SameTerm condition))
+                    (some (fn [^Compare c]
+                            (and (or (iri? (.getLeftArg c)) (iri? (.getRightArg c))) (foreign? c)))
+                          (nodes Compare condition))))
+              conditions)
+        (some (fn [^BindingSetAssignment b]
+                (and (= 1 (count (seq (.getBindingSets b))))
+                     (seq (set/intersection outer (set (.getBindingNames b))))))
+              (nodes BindingSetAssignment pattern)))))
+
+(defn- reject-early-filter!
+  "A FILTER of a group sees all the group's variables, but RDF4J's parser puts
+   one written before an OPTIONAL or a MINUS below the patterns that follow (see
+   the Join method), where a variable they bind is still unbound. RDF4J's own
+   evaluation usually has the value there. Groups with EXISTS or MINUS are left
+   to it when that matters."
+  [left right]
+  (when (or (early-filter? left right) (early-filter? right left))
+    (throw (UnsupportedOperationException.
+            "RamaSail does not yet support EXISTS before an OPTIONAL, or FILTER before a MINUS, when a later pattern binds a variable it uses"))))
+
+(defn- and-exprs [exprs]
+  (reduce (fn [l r] {:type :logic :op :and :left l :right r}) exprs))
+
+(defn- semi-join-node [left right join-vars condition anti?]
+  (cond-> {:op :semi-join :left left :right right :join-vars join-vars :anti? anti?}
+    condition (assoc :condition condition)))
+
+(defn- with-keyed-right
+  "The :semi-join `node` with a :keyed (see `keyed-right`) when it has join variables.
+   `one?`: a single right row per key decides."
+  [node one?]
+  (if (seq (:join-vars node))
+    (assoc node :keyed (keyed-right (:right node) (:join-vars node) one?))
+    (dissoc node :keyed)))
+
+(defn- shared-assured-vars
+  "Hash keys of a semi-join, as in compute-join-vars."
+  [left-exprs right]
+  (mapv #(str "?" %) (set/intersection (assured-binding-names left-exprs) (assured-binding-names [right]))))
+
+(defn- compile-exists
+  "`sub-plan`, the plan of the join of `args`, reduced to the rows for which
+   `pattern` has a match (none with `anti?`)."
+  [sub-plan args {:keys [^TupleExpr pattern anti?]}]
+  (let [outer (all-binding-names args)
+        [^TupleExpr inner conditions] (loop [p pattern conditions []]
+                                        (if (instance? Filter p)
+                                          (recur (.getArg ^Filter p) (into conditions (conjuncts (.getCondition ^Filter p))))
+                                          [p conditions]))
+        own-vars (assured-binding-names [inner])
+        ;; filters on the pattern's own variables run inside it, the others on the joined row
+        inside? #(set/subset? (set/intersection (mentioned-vars %) outer) own-vars)
+        own-filters (filterv inside? conditions)
+        joined-filters (vec (remove inside? conditions))]
+    (when-not (substitution-safe? inner outer)
+      (throw (UnsupportedOperationException.
+              "RamaSail does not yet support EXISTS whose pattern uses an outer variable it does not bind first")))
+    (when (or (partly-bound-join? args (mentioned-vars pattern))
+              (partly-bound-join? [inner] (into #{} (mapcat mentioned-vars) conditions)))
+      (throw (UnsupportedOperationException.
+              "RamaSail leaves EXISTS on a variable that a joined pattern may leave unbound to RDF4J")))
+    (when (rdf4j-ignores-outer? pattern conditions own-vars outer)
+      (throw (UnsupportedOperationException.
+              "RamaSail leaves EXISTS with sameTerm or = <iri> on an outer variable, or a one-row VALUES, to RDF4J")))
+    (let [right (if (seq own-filters)
+                  (compile-filter (tuple-expr->plan inner) [inner] own-filters)
+                  (tuple-expr->plan inner))
+          condition (when (seq joined-filters) (and-exprs (map value-expr->plan joined-filters)))
+          shared (set/intersection outer (all-binding-names [inner]))
+          join-vars (shared-assured-vars args inner)
+          independent? (and (nil? condition) (empty? shared))]
+      (with-keyed-right
+        (semi-join-node sub-plan
+                        ;; the same answer for every row: one solution decides it
+                        (if independent? {:op :slice :sub-plan right :offset 0 :limit 1} right)
+                        join-vars
+                        condition
+                        anti?)
+        (and (nil? condition) (= (count shared) (count join-vars)))))))
+
+(defn- compile-filter
+  "Filter `sub-plan`, the plan of the join of `args`, by `condition`: a ValueExpr,
+   or a vector of them that must all hold. The plain conditions run first."
+  [sub-plan args condition]
+  (let [conditions (if (vector? condition) condition (conjuncts condition))
+        tests (keep exists-test conditions)
+        plain (remove exists-test conditions)
+        filtered (if (seq plain)
+                   {:op :filter
+                    :sub-plan sub-plan
+                    :expr (if (or (seq tests) (vector? condition))
+                            (and-exprs (map value-expr->plan plain))
+                            (value-expr->plan condition))}
+                   sub-plan)]
+    (reduce #(compile-exists %1 args %2) filtered tests)))
+
 (defmethod tuple-expr->plan Filter [^Filter f]
-  {:op :filter
-   :sub-plan (tuple-expr->plan (.getArg f))
-   :expr (value-expr->plan (.getCondition f))})
+  (compile-filter (tuple-expr->plan (.getArg f)) [(.getArg f)] (.getCondition f)))
+
+(defmethod tuple-expr->plan Difference [^Difference d]
+  ;; MINUS removes a row only when it agrees with a solution of the right side
+  ;; on at least one variable both bind. The right side sees no outer values.
+  (let [left (.getLeftArg d)
+        right (.getRightArg d)
+        join-vars (shared-assured-vars [left] right)]
+    (cond
+      ;; RDF4J removes even a row without bindings, which shares no variable
+      (empty? (assured-binding-names [left]))
+      (throw (UnsupportedOperationException.
+              "RamaSail leaves MINUS with nothing bound before it to RDF4J"))
+
+      ;; nothing in common: MINUS removes nothing
+      (empty? (set/intersection (all-binding-names [left]) (all-binding-names [right])))
+      (tuple-expr->plan left)
+
+      ;; every pair of rows has the join variables in common
+      (seq join-vars)
+      (semi-join-node (tuple-expr->plan left) (tuple-expr->plan right) join-vars nil true)
+
+      :else
+      (throw (UnsupportedOperationException.
+              "RamaSail does not yet support MINUS whose shared variables may all be unbound")))))
 
 (defmethod tuple-expr->plan Extension [^Extension ext]
   {:op :bind
@@ -579,7 +927,11 @@
                  :right (substitute-in-expr (:right expr) bindings-map))
     :str (assoc expr :arg (substitute-in-expr (:arg expr) bindings-map))
     :coalesce (assoc expr :args (mapv #(substitute-in-expr % bindings-map) (:args expr)))
-    :bound expr  ;; BOUND checks the variable itself, don't substitute
+    :bound (if (contains? bindings-map (subs (:var expr) 1))
+             {:type :const :val (val->str BooleanLiteral/TRUE)}
+             expr)
+    (:agg :is-triple :triple-subject :triple-predicate :triple-object)
+    (cond-> expr (:arg expr) (assoc :arg (substitute-in-expr (:arg expr) bindings-map)))
     :if (assoc expr
                :condition (substitute-in-expr (:condition expr) bindings-map)
                :then (substitute-in-expr (:then expr) bindings-map)
@@ -618,33 +970,108 @@
                    (contains? bindings-map key)))
                join-vars)))
 
+(defn- rebind-substituted
+  "`substituted` (`plan` after substitution) binding `vars` again where `plan`
+   bound them in every row: its patterns now hold constants, but its rows must
+   still have the variables. COALESCE, since VALUES is not substituted and may
+   hold another value."
+  [substituted plan vars bindings-map]
+  (let [always (always-bound-vars plan)
+        bindings (into [] (for [v vars
+                                :let [value (get bindings-map (subs v 1))]
+                                :when (and value (contains? always v))]
+                            {:var v :expr {:type :coalesce :args [{:type :var :name v}
+                                                                  {:type :const :val value}]}}))]
+    (if (seq bindings)
+      {:op :bind :sub-plan substituted :bindings bindings}
+      substituted)))
+
+(declare substitute-in-plan)
+
+(defn- values-vars
+  "The variables of the VALUES tables in `plan`."
+  [plan]
+  (into #{} (mapcat :vars) (filter #(= :values (:op %)) (tree-seq coll? seq plan))))
+
+(defn- keyed-right
+  "The right side of a semi-join for the values of one left row's `join-vars`:
+   {:placeholders {var constant} :plan p :one? bool}, where p holds the placeholders
+   as constants. This is how RDF4J evaluates EXISTS; the executor prefers it
+   when there are few different keys (see semi-join-right-plan in
+   query/helpers). With `one?` the first match ends the search, unless a VALUES
+   table, which is not substituted, may still disagree with the key."
+  [right join-vars one?]
+  (let [placeholders (into {} (map (fn [v] [v (str "<urn:x-rama-sail:key:" (subs v 1) ">")])) join-vars)
+        bindings-map (update-keys placeholders #(subs % 1))
+        plan (rebind-substituted (substitute-in-plan right bindings-map) right join-vars bindings-map)]
+    {:placeholders placeholders
+     :plan (if (and one? (empty? (values-vars right)))
+             {:op :slice :sub-plan plan :offset 0 :limit 1}
+             plan)
+     :one? one?}))
+
 (defn- substitute-in-plan
   "Recursively substitute bound variables with constant values throughout a plan."
   [plan bindings-map]
   (case (:op plan)
     :bgp (assoc plan :pattern (substitute-in-pattern (:pattern plan) bindings-map))
-    :values plan  ;; VALUES bindings are already constants, nothing to substitute
+    :values plan  ;; left as it is, like RDF4J does
     :join (assoc plan
                  :left (substitute-in-plan (:left plan) bindings-map)
                  :right (substitute-in-plan (:right plan) bindings-map)
                  :join-vars (remove-substituted-vars (:join-vars plan) bindings-map))
     :left-join (cond-> (assoc plan
                               :left (substitute-in-plan (:left plan) bindings-map)
-                              :right (substitute-in-plan (:right plan) bindings-map)
+                              ;; variables only a matched OPTIONAL binds
+                              :right (rebind-substituted
+                                      (substitute-in-plan (:right plan) bindings-map)
+                                      (:right plan)
+                                      (set/difference (always-bound-vars (:right plan)) (always-bound-vars (:left plan)))
+                                      bindings-map)
                               :join-vars (remove-substituted-vars (:join-vars plan) bindings-map))
                  (:condition plan) (assoc :condition (substitute-in-expr (:condition plan) bindings-map)))
-    :union (assoc plan
-                  :left (substitute-in-plan (:left plan) bindings-map)
-                  :right (substitute-in-plan (:right plan) bindings-map))
+    :semi-join (let [left (substitute-in-plan (:left plan) bindings-map)
+                     right (substitute-in-plan (:right plan) bindings-map)
+                     ;; a VALUES table on the right may still bind a variable whose
+                     ;; value the left rows no longer hold: compare it here
+                     unchecked (for [v (-> (always-bound-vars (:left plan))
+                                           (set/intersection (values-vars right) (get-plan-vars right))
+                                           (set/difference (get-plan-vars left)))
+                                     :let [value (get bindings-map (subs v 1))]
+                                     :when value
+                                     :let [constant {:type :const :val value}]]
+                                 {:type :same-term
+                                  :left {:type :coalesce :args [{:type :var :name v} constant]}
+                                  :right constant})]
+                 (cond-> (assoc plan
+                                :left left
+                                :right (if (seq unchecked)
+                                         {:op :filter :sub-plan right :expr (and-exprs unchecked)}
+                                         right)
+                                :join-vars (remove-substituted-vars (:join-vars plan) bindings-map))
+                   (:condition plan) (assoc :condition (substitute-in-expr (:condition plan) bindings-map))
+                   (:keyed plan) (with-keyed-right (:one? (:keyed plan)))))
+    :union (let [both (always-bound-vars plan)
+                 ;; variables only this branch binds
+                 branch #(rebind-substituted (substitute-in-plan % bindings-map) %
+                                             (set/difference (always-bound-vars %) both) bindings-map)]
+             (assoc plan :left (branch (:left plan)) :right (branch (:right plan))))
     :filter (assoc plan
                    :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map)
                    :expr (substitute-in-expr (:expr plan) bindings-map))
-    :project (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
+    :project (assoc plan :sub-plan (rebind-substituted (substitute-in-plan (:sub-plan plan) bindings-map)
+                                                       (:sub-plan plan) (:vars plan) bindings-map))
     :distinct (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
     :slice (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
-    :order (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
-    :bind (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
-    :group (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
+    :order (assoc plan
+                  :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map)
+                  :order-specs (mapv #(update % :expr substitute-in-expr bindings-map) (:order-specs plan)))
+    :bind (assoc plan
+                 :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map)
+                 :bindings (mapv #(update % :expr substitute-in-expr bindings-map) (:bindings plan)))
+    :group (assoc plan
+                  :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map)
+                  :aggregates (mapv #(update % :agg substitute-in-expr bindings-map) (:aggregates plan)))
     :ask (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
     :self-join (assoc plan
                       :predicate (substitute-var (:predicate plan) bindings-map)

@@ -3,17 +3,20 @@
 
    A seeded generator builds small SPARQL SELECT queries from the constructs
    where variables may be unbound — OPTIONAL (with and without a condition),
-   UNION, FILTER, BIND, VALUES with UNDEF, projecting subqueries, GRAPH — over
+   UNION, FILTER, BIND, VALUES with UNDEF, projecting subqueries, GRAPH,
+   FILTER [NOT] EXISTS, MINUS — over
    a tiny dense dataset. Each query is run as
 
      raw        the unoptimized Rama plan (tuple-expr->plan)
      opt        the optimized plan, no statistics
      opt+stats  the optimized plan with the module's real statistics (the
                 production path: same bindings and scope memo as the adapter)
+     opt+keys   the optimized plan, made to evaluate the right side of EXISTS and
+                MINUS once per key; on this small dataset it would rarely do so
 
    and two properties are checked:
 
-   1. PLANS AGREE (every query): raw, opt and opt+stats return the same bag.
+   1. PLANS AGREE (every query): all of them return the same bag.
       Needs no oracle; this is the property optimizer bugs break.
    2. MATCHES RDF4J (queries in the RDF4J-safe fragment): opt returns the same
       bag as RDF4J's MemoryStore.
@@ -57,7 +60,7 @@
   (:import (java.io StringReader)
            (java.util Random)
            (org.eclipse.rdf4j.model Model Resource ValueFactory)
-           (org.eclipse.rdf4j.query Binding)
+           (org.eclipse.rdf4j.query Binding MalformedQueryException)
            (org.eclipse.rdf4j.model.impl SimpleValueFactory)
            (org.eclipse.rdf4j.model.vocabulary XSD)
            (org.eclipse.rdf4j.query.parser.sparql SPARQLParser)
@@ -113,6 +116,7 @@
 ;;; el      = [:triple s p o] | [:optional group cond-expr?] | [:union group group]
 ;;;         | [:filter expr] | [:bind expr var] | [:values [var ...] [[term|nil ...] ...]]
 ;;;         | [:subquery distinct? [var ...] group] | [:graph term-or-var group]
+;;;         | [:exists negated? group] | [:minus group]
 ;;; query   = {:distinct? bool :group group}
 ;;; ---------------------------------------------------------------------------
 
@@ -175,13 +179,13 @@
 
 (defn- el-scope
   "Variables an element puts in scope (SPARQL 18.2.1): FILTER binds nothing,
-   a subquery only its projection."
+   a subquery only its projection; EXISTS and MINUS bind nothing."
   [[t & args]]
   (case t
     :triple (set (filter #(str/starts-with? % "?") args))
     :optional (in-scope-vars (first args))
     :union (into (in-scope-vars (first args)) (in-scope-vars (second args)))
-    :filter #{}
+    (:filter :exists :minus) #{}
     :bind #{(second args)}
     :values (set (first args))
     :subquery (set (second args))
@@ -195,7 +199,8 @@
 (defn- gen-el [^Random rnd depth scope]
   (let [kind (weighted rnd (cond-> [[:triple 5] [:filter 2] [:bind 1] [:values 0.8]]
                              (pos? depth) (into [[:optional 2.5] [:union 1.5]
-                                                 [:subquery 1] [:graph 0.6]])))]
+                                                 [:subquery 1] [:graph 0.6]
+                                                 [:exists 1.5] [:minus 1]])))]
     (case kind
       :triple (gen-triple rnd)
       :filter [:filter (gen-expr rnd 2)]
@@ -210,6 +215,13 @@
       :optional [:optional (gen-group rnd (dec depth))
                  (when (chance? rnd 0.25) (gen-expr rnd 1))]
       :union [:union (gen-group rnd (dec depth)) (gen-group rnd (dec depth))]
+      ;; mostly patterns and filters, which compile; any group now and then
+      :exists [:exists (chance? rnd 0.6)
+               (if (chance? rnd 0.8)
+                 {:els (cond-> (vec (repeatedly (inc (.nextInt rnd 2)) #(gen-triple rnd)))
+                         (chance? rnd 0.5) (conj [:filter (gen-expr rnd 1)]))}
+                 (gen-group rnd (dec depth)))]
+      :minus [:minus (gen-group rnd (dec depth))]
       :subquery (let [g (gen-group rnd (dec depth))
                       avail (vec (in-scope-vars g))
                       proj (if (seq avail)
@@ -219,10 +231,16 @@
       :graph [:graph (if (chance? rnd 0.7) "?g" (pick rnd GRAPHS))
               {:els [(gen-triple rnd)]}])))
 
+(defn- minus-last
+  "MINUS moved behind the other elements, as people write it: before a pattern it
+   is often left to RDF4J, which checks nothing here."
+  [els]
+  (vec (sort-by #(= :minus (first %)) els)))
+
 (defn- gen-group [^Random rnd depth]
   (loop [n (inc (.nextInt rnd 3)) els [] scope #{}]
     (if (zero? n)
-      {:els els}
+      {:els (if (chance? rnd 0.9) (minus-last els) els)}
       (let [el (gen-el rnd depth scope)]
         (recur (dec n) (conj els el) (into scope (el-scope el)))))))
 
@@ -232,11 +250,6 @@
         (coll? x) (reduce + (map triple-count x))
         :else 0))
 
-(defn- gen-query [^Random rnd]
-  ;; Bound the number of triple patterns so worst-case cross products stay small.
-  (loop []
-    (let [q {:distinct? (chance? rnd 0.2) :group (gen-group rnd 2)}]
-      (if (<= 1 (triple-count q) 5) q (recur)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Rendering
@@ -271,6 +284,8 @@
                      (when c (str " FILTER(" (render-expr c) ")")) " }"))
     :union (str "{ " (render-group (first args)) " } UNION { " (render-group (second args)) " }")
     :filter (str "FILTER(" (render-expr (first args)) ")")
+    :exists (str "FILTER " (when (first args) "NOT ") "EXISTS { " (render-group (second args)) " }")
+    :minus (str "MINUS { " (render-group (first args)) " }")
     :bind (str "BIND(" (render-expr (first args)) " AS " (second args) ")")
     :values (let [[vs rows] args]
               (str "VALUES (" (str/join " " vs) ") { "
@@ -316,6 +331,8 @@
                           [[:subquery d? (into (subvec vs 0 i) (subvec vs (inc i))) g]])
                         (map (fn [g'] [[:subquery d? vs g']]) (shrink-group g))))
     :graph [(:els (second args))]
+    :exists (map (fn [g'] [[:exists (first args) g']]) (shrink-group (second args)))
+    :minus (map (fn [g'] [[:minus g']]) (shrink-group (first args)))
     :filter (map (fn [e] [[:filter e]]) (shrink-expr (first args)))
     :values (let [[vs rows] args]
               (for [i (range (count rows)) :when (> (count rows) 1)]
@@ -406,7 +423,7 @@
     :union (set/intersection (certain-vars (first args)) (certain-vars (second args)))
     :subquery (let [[_ vs g] args] (set/intersection (set vs) (certain-vars g)))
     :graph (cond-> (certain-vars (second args)) (qvar? (first args)) (conj (first args)))
-    (:optional :filter) #{}))
+    (:optional :filter :exists :minus) #{}))
 
 (defn- certain-vars [group] (reduce into #{} (map certain-el (:els group))))
 
@@ -457,6 +474,14 @@
               (group-violations (first args) others true)
               (group-violations (second args) others true))
       :graph (group-violations (second args) others true)
+      ;; EXISTS and MINUS that depend on RDF4J's departures from the spec are
+      ;; left to RDF4J (:unsupported), so here only their own groups can deviate.
+      ;; A filter directly in an EXISTS group may use an outer variable: EXISTS
+      ;; means "with the outer values" for RDF4J as for Rama.
+      :exists (remove (fn [[rule el]]
+                        (and (= rule :nested-filter-outer-ref) (some #(identical? el %) (:els (second args)))))
+                      (group-violations (second args) others true))
+      :minus (group-violations (first args) others true)
       :subquery (let [[_ vs g] args]
                   (concat
                    ;; a projected variable the body may not bind is treated as bound
@@ -500,6 +525,19 @@
                        (every? ok-group? (filter map? args))
                        (recur more (into scope (el-scope el))))))))]
     (ok-group? (:group q))))
+
+(defn- parses?
+  "RDF4J's parser refuses a BIND to a variable that only an earlier EXISTS or
+   MINUS of the group mentions, which SPARQL allows."
+  [q]
+  (try (.parseQuery (SPARQLParser.) (render q) nil) true
+       (catch MalformedQueryException _ false)))
+
+(defn- gen-query [^Random rnd]
+  ;; Bound the number of triple patterns so worst-case cross products stay small.
+  (loop []
+    (let [q {:distinct? (chance? rnd 0.2) :group (gen-group rnd 2)}]
+      (if (and (<= 1 (triple-count q) 5) (parses? q)) q (recur)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Evaluation
@@ -547,7 +585,11 @@
                        :opt+stats (binding [opt/*predicate-stats* (:predicate-stats stats)
                                             opt/*global-stats* (:global-stats stats)]
                                     (opt/with-scope-cache
-                                      (opt/optimize-plan (compilation/tuple-expr->plan te))))}
+                                      (opt/optimize-plan (compilation/tuple-expr->plan te))))
+                       ;; EXISTS / MINUS read one key at a time, as if a scan were dear
+                       :opt+keys (with-redefs [opt/scanned-rows-per-key 1/1000
+                                               opt/keyed-lookup (constantly nil)]
+                                   (opt/optimize-plan raw))}
                 bags (into {} (for [[k plan] plans]
                                 [k (try (frequencies (rama-rows plan))
                                         (catch Throwable t {::error (str (class t) ": " (.getMessage t))}))]))
@@ -591,7 +633,9 @@
                      (count (:rdf4j-mismatch by-status)) (count (:unsupported by-status))
                      (count (:skipped by-status)) (count checked) informative))
     (testing "the generator exercises the Rama path with informative queries"
-      (is (< (count (:unsupported by-status)) (* 0.05 n))
+      ;; about 18%: shapes of EXISTS and MINUS that the README lists as left to
+      ;; RDF4J. With so few variable names, groups often share one by accident.
+      (is (< (count (:unsupported by-status)) (* 0.25 n))
           (pr-str (map :sparql (take 5 (:unsupported by-status)))))
       (is (> informative (* 0.2 n)) "too few RDF4J-checked queries return rows"))
     (doseq [status [:plans-disagree :rdf4j-mismatch]
