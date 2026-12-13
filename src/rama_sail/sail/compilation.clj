@@ -2,7 +2,7 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [rama-sail.sail.serialization :refer [val->str]]
-            [rama-sail.sail.optimization :refer [is-variable? estimate-plan-cardinality]])
+            [rama-sail.sail.optimization :refer [is-variable? estimate-plan-cardinality always-bound-vars]])
   (:import [org.eclipse.rdf4j.query.algebra And ArbitraryLengthPath BindingSetAssignment Compare Compare$CompareOp Distinct EmptySet Reduced Filter LeftJoin Not Or TupleExpr StatementPattern Join Projection SingletonSet Union ValueConstant ValueExpr Var QueryRoot Slice ZeroLengthPath
             Extension ExtensionElem MathExpr MathExpr$MathOp Str Coalesce Bound FunctionCall
             Order OrderElem
@@ -10,7 +10,8 @@
             If Regex In ListMemberOperator IsURI IsBNode IsLiteral IsNumeric Lang LangMatches Datatype SameTerm
             TripleRef ValueExprTripleRef StatementPattern$Scope
             IsTriple TripleComponent TripleComponent$Role]
-           [org.eclipse.rdf4j.query BindingSet]))
+           [org.eclipse.rdf4j.query BindingSet]
+           [org.eclipse.rdf4j.model.impl BooleanLiteral]))
 
 ;;; -----------------------------------------------------------------------------
 ;;; Query Planner - Plan Compilation
@@ -579,7 +580,11 @@
                  :right (substitute-in-expr (:right expr) bindings-map))
     :str (assoc expr :arg (substitute-in-expr (:arg expr) bindings-map))
     :coalesce (assoc expr :args (mapv #(substitute-in-expr % bindings-map) (:args expr)))
-    :bound expr  ;; BOUND checks the variable itself, don't substitute
+    :bound (if (contains? bindings-map (subs (:var expr) 1))
+             {:type :const :val (val->str BooleanLiteral/TRUE)}
+             expr)
+    (:agg :is-triple :triple-subject :triple-predicate :triple-object)
+    (cond-> expr (:arg expr) (assoc :arg (substitute-in-expr (:arg expr) bindings-map)))
     :if (assoc expr
                :condition (substitute-in-expr (:condition expr) bindings-map)
                :then (substitute-in-expr (:then expr) bindings-map)
@@ -618,33 +623,65 @@
                    (contains? bindings-map key)))
                join-vars)))
 
+(defn- rebind-substituted
+  "`substituted` (`plan` after substitution) binding `vars` again where `plan`
+   bound them in every row: its patterns now hold constants, but its rows must
+   still have the variables. COALESCE, since VALUES is not substituted and may
+   hold another value."
+  [substituted plan vars bindings-map]
+  (let [always (always-bound-vars plan)
+        bindings (into [] (for [v vars
+                                :let [value (get bindings-map (subs v 1))]
+                                :when (and value (contains? always v))]
+                            {:var v :expr {:type :coalesce :args [{:type :var :name v}
+                                                                  {:type :const :val value}]}}))]
+    (if (seq bindings)
+      {:op :bind :sub-plan substituted :bindings bindings}
+      substituted)))
+
+(declare substitute-in-plan)
+
 (defn- substitute-in-plan
   "Recursively substitute bound variables with constant values throughout a plan."
   [plan bindings-map]
   (case (:op plan)
     :bgp (assoc plan :pattern (substitute-in-pattern (:pattern plan) bindings-map))
-    :values plan  ;; VALUES bindings are already constants, nothing to substitute
+    :values plan  ;; left as it is, like RDF4J does
     :join (assoc plan
                  :left (substitute-in-plan (:left plan) bindings-map)
                  :right (substitute-in-plan (:right plan) bindings-map)
                  :join-vars (remove-substituted-vars (:join-vars plan) bindings-map))
     :left-join (cond-> (assoc plan
                               :left (substitute-in-plan (:left plan) bindings-map)
-                              :right (substitute-in-plan (:right plan) bindings-map)
+                              ;; variables only a matched OPTIONAL binds
+                              :right (rebind-substituted
+                                      (substitute-in-plan (:right plan) bindings-map)
+                                      (:right plan)
+                                      (set/difference (always-bound-vars (:right plan)) (always-bound-vars (:left plan)))
+                                      bindings-map)
                               :join-vars (remove-substituted-vars (:join-vars plan) bindings-map))
                  (:condition plan) (assoc :condition (substitute-in-expr (:condition plan) bindings-map)))
-    :union (assoc plan
-                  :left (substitute-in-plan (:left plan) bindings-map)
-                  :right (substitute-in-plan (:right plan) bindings-map))
+    :union (let [both (always-bound-vars plan)
+                 ;; variables only this branch binds
+                 branch #(rebind-substituted (substitute-in-plan % bindings-map) %
+                                             (set/difference (always-bound-vars %) both) bindings-map)]
+             (assoc plan :left (branch (:left plan)) :right (branch (:right plan))))
     :filter (assoc plan
                    :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map)
                    :expr (substitute-in-expr (:expr plan) bindings-map))
-    :project (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
+    :project (assoc plan :sub-plan (rebind-substituted (substitute-in-plan (:sub-plan plan) bindings-map)
+                                                       (:sub-plan plan) (:vars plan) bindings-map))
     :distinct (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
     :slice (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
-    :order (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
-    :bind (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
-    :group (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
+    :order (assoc plan
+                  :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map)
+                  :order-specs (mapv #(update % :expr substitute-in-expr bindings-map) (:order-specs plan)))
+    :bind (assoc plan
+                 :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map)
+                 :bindings (mapv #(update % :expr substitute-in-expr bindings-map) (:bindings plan)))
+    :group (assoc plan
+                  :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map)
+                  :aggregates (mapv #(update % :agg substitute-in-expr bindings-map) (:aggregates plan)))
     :ask (assoc plan :sub-plan (substitute-in-plan (:sub-plan plan) bindings-map))
     :self-join (assoc plan
                       :predicate (substitute-var (:predicate plan) bindings-map)

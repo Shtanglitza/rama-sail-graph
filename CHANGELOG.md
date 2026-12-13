@@ -275,6 +275,11 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     IRIs and custom datatypes are a type error), as in SPARQL, RDF4J and Jena.
 
 ### Fixed
+- **Pre-bound variables (`setBinding`) are part of the result again.** A query prepared with
+  `setBinding("s", ...)` that ran as a Rama plan returned rows without `?s`, and `BIND`, `ORDER BY`
+  and aggregates over `?s` saw it unbound. The variable now has its value there, as in RDF4J's
+  MemoryStore. A `VALUES` table in the query that also sets the variable keeps its own values, as in
+  RDF4J.
 - **A `FILTER` before an `OPTIONAL` now sees the group's `VALUES`, as in RDF4J.** For
   `{ FILTER(isIRI(?a)) OPTIONAL { ... } VALUES ?a { ... } }`, RDF4J's parser places the filter below
   the join with `VALUES`, and RDF4J evaluates the `VALUES` table first, so the filter sees `?a`. The

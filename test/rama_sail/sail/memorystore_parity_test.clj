@@ -400,3 +400,45 @@ _:b2 <http://ex/w7c> \"X\" .
           (parity! (Q "SELECT ?s ?o { ?s :dp+ ?o }"))
           (parity! (Q "SELECT ?s ?o { ?s :dp* ?o }"))
           (parity! (Q "SELECT ?o { :d1 :dp/:dp ?o }")))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Initial bindings (setBinding)
+;;; ---------------------------------------------------------------------------
+
+(def ^:private exists-statements
+  "x1..x4 have :ev values, some closed, linked or in several graphs."
+  [["x1" "ev" "y1" nil] ["x1" "ev" "y1" "eg1"] ["x2" "ev" "y2" nil] ["x3" "ev" "y3" nil] ["x4" "ev" "y4" "eg1"]
+   ["x1" "closed" "yes" nil] ["x3" "closed" "no" nil] ["x3" "closed" "yes" "eg1"]
+   ["x2" "alt" "y2" nil] ["x3" "alt" "y1" nil] ["x3" "alt" "y3" nil] ["x4" "alt" "y2" "eg1"]
+   ["x2" "nxt" "x1" nil] ["x3" "nxt" "x2" nil] ["x1" "nxt" "x3" "eg1"]
+   ["x1" RDF-TYPE "ET" nil] ["x3" RDF-TYPE "ET" "eg1"] ["blocker" "blocks" "x2" nil]])
+
+(deftest test-initial-bindings-parity
+  ;; The Rama path substitutes a pre-bound variable into the patterns; the rows
+  ;; must still hold it.
+  (with-statements
+    exists-statements
+    (fn []
+      (let [bound-rows (fn [repo q]
+                         (with-open [c (.getConnection repo)]
+                           (let [tq (.prepareTupleQuery c (str P q))]
+                             (.setBinding tq "s" (.createIRI (SimpleValueFactory/getInstance) "http://ex/x3"))
+                             (with-open [it (.evaluate tq)]
+                               (frequencies (map (fn [bs] (into {} (for [b bs] [(.getName b) (str (.getValue b))])))
+                                                 (iterator-seq it)))))))]
+        (doseq [q ["SELECT * { ?s :ev ?v }"
+                   "SELECT ?v { ?s :ev ?v }"
+                   "SELECT ?s (COUNT(?v) AS ?n) { ?s :ev ?v } GROUP BY ?s"
+                   "SELECT DISTINCT ?s { ?s :alt ?v } ORDER BY ?s"
+                   "SELECT * { ?s :ev ?v } LIMIT 1"
+                   ;; expressions and VALUES see the bound value too
+                   "SELECT ?v ?b ?t { ?s :ev ?v BIND(BOUND(?s) AS ?b) BIND(STR(?s) AS ?t) }"
+                   "SELECT ?v { ?s :ev ?v FILTER(BOUND(?s)) }"
+                   "SELECT (COUNT(?s) AS ?n) (MIN(STR(?s)) AS ?m) { ?s :ev ?v }"
+                   "SELECT ?x { ?x :ev ?v } ORDER BY (?x = ?s) ?x LIMIT 2"
+                   "SELECT * { VALUES ?s { :x1 :x3 } ?s :ev ?v }"
+                   "SELECT * { VALUES (?s ?k) { (:x1 1) (UNDEF 2) (:x3 3) } ?s :ev ?v }"
+                   "SELECT ?s ?v { ?x :ev ?v }"
+                   "SELECT * { VALUES (?s ?k) { (:x1 1) (UNDEF 2) } }"
+                   "SELECT * { ?x :ev ?v OPTIONAL { ?s :alt ?v } }"]]
+          (is (= (bound-rows *mem* q) (bound-rows *rama* q)) q))))))
