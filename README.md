@@ -442,7 +442,7 @@ RamaSail passes 41 of 41 tests in the RDF4J **RDFStoreTest** compliance suite (`
 | Triple terms (`<<( s p o )>>`), reified triples (`<< s p o >>`, `~ ?r`, `{| |}`) | | |
 | `isTRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `TRIPLE()` | | |
 
-Some unsupported operators are automatically handled by falling back to RDF4J's `DefaultEvaluationStrategy`, which evaluates locally via `getStatements`. This ensures correct results but without distributed execution benefits. `SERVICE` is a special case and is currently rejected explicitly rather than evaluated through fallback.
+Some unsupported operators are automatically handled by falling back to RDF4J's `DefaultEvaluationStrategy`, which evaluates locally via `getStatements`. This ensures correct results but without distributed execution benefits: it makes one store round trip per pattern and binding, so it can be many times slower. Each fallback logs a warning that names the reason and counts in `ramasail_queries_total{status="fallback"}`. To find them in tests or benchmarks, create the SAIL with `:fallback :error`: such a query then throws instead. `SERVICE` is a special case and is currently rejected explicitly rather than evaluated through fallback.
 
 **A triple stored in several graphs** matches a pattern outside `GRAPH` once per graph that holds
 it, as in RDF4J's MemoryStore and NativeStore: with `:a :p :b` in the default graph and in `:g`,
@@ -766,7 +766,7 @@ The following optimizations are applied automatically during query planning:
 
 ## Known Limitations
 
-- **Query fallback**: Some unsupported SPARQL operators fall back to RDF4J's local evaluation strategy, which may not scale for large datasets; `SERVICE` is explicitly unsupported
+- **Query fallback**: Some unsupported SPARQL operators fall back to RDF4J's local evaluation strategy, which may not scale for large datasets; `:fallback :error` makes such queries throw instead. `SERVICE` is explicitly unsupported
 - **Triple terms with variables are filtered, not indexed**: a constant triple term is an index lookup, but `<< ?s :p ?o >>` reads every triple term in that position (every `rdf:reifies` statement, or every object of the pattern) and filters by its parts, unless another pattern in the query is more selective
 - **Numeric and boolean literals are stored in canonical form**: `"1.0"^^xsd:decimal` reads back as `"1"^^xsd:decimal`, `"1e0"^^xsd:double` as `"1.0"^^xsd:double`, `"TRUE"^^xsd:boolean` as `"true"^^xsd:boolean`. The value is kept, the lexical form is not, so equal values match each other in queries, but a graph read back is not always identical to the one loaded
 - **Language tags match case-sensitively in graph patterns**: a pattern with `"abc"@EN` does not find a stored `"abc"@en` (RDF treats the two as the same literal). Filters with `=` and `LANGMATCHES` compare tags case-insensitively. The bulk loader stores tags as written

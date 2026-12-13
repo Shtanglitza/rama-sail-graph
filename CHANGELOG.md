@@ -29,6 +29,9 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   response timing reveals nothing about a guessed token.
 
 ### Added
+- **`:fallback :error`**, an option of `create-rama-sail`: a query that cannot run as a Rama plan throws
+  instead of falling back to RDF4J's evaluation, so tests and benchmarks notice it. The default,
+  `:rdf4j`, is unchanged.
 - **Docker: two workers on one host.** `docker-compose.two-workers.yml` adds a second supervisor and
   deploys the module on two worker processes (`RAMA_WORKERS`, new in the entrypoint, default 1; the
   deploy waits for that many supervisors). `docker/ryow-stress.py` writes through SPARQL UPDATE and

@@ -17,6 +17,7 @@
   (:import (java.io StringReader)
            (org.eclipse.rdf4j.model Resource)
            (org.eclipse.rdf4j.model.impl SimpleValueFactory)
+           (org.eclipse.rdf4j.query QueryEvaluationException)
            (org.eclipse.rdf4j.repository.sail SailRepository)
            (org.eclipse.rdf4j.rio Rio RDFFormat)
            (org.eclipse.rdf4j.sail.memory MemoryStore)))
@@ -442,3 +443,19 @@ _:b2 <http://ex/w7c> \"X\" .
                    "SELECT * { VALUES (?s ?k) { (:x1 1) (UNDEF 2) } }"
                    "SELECT * { ?x :ev ?v OPTIONAL { ?s :alt ?v } }"]]
           (is (= (bound-rows *mem* q) (bound-rows *rama* q)) q))))))
+
+;;; ---------------------------------------------------------------------------
+;;; The :fallback option
+;;; ---------------------------------------------------------------------------
+
+(deftest test-fallback-error-option
+  (let [strict (doto (SailRepository. (rsail/create-rama-sail *ipc* module-name {:fallback :error})) (.init))
+        from-graph (str P "SELECT * FROM :g { ?s :inGraph ?o }")]
+    (try
+      (is (= 4 (count (rows strict (str P "SELECT * { ?s :name ?n }")))))
+      (doseq [q [(str P "SELECT * { ?s :name ?n BIND(UCASE(?n) AS ?u) }") from-graph]]
+        (is (seq (rows *rama* q)) "answered by RDF4J by default")
+        (is (thrown-with-msg? QueryEvaluationException #":fallback :error" (rows strict q)) q))
+      (is (= 2 (count (fallback-rows strict from-graph)))
+          "a transaction with uncommitted changes still reads its own writes through RDF4J")
+      (finally (.shutDown strict)))))
