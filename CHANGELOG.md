@@ -151,6 +151,15 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are shrunk to a minimal query. `RANDOM_QUERY_SEED` / `RANDOM_QUERY_COUNT` override the run.
 
 ### Changed
+- **`FILTER EXISTS`, `FILTER NOT EXISTS` and `MINUS` run in Rama** instead of falling back to RDF4J's
+  evaluation, which made one store round trip per row
+  ([#53](https://github.com/Shtanglitza/rama-sail-graph/issues/53)). They compile to a semi-join or
+  anti-join (new `semi-join` query topology, no new PState) that reads the inner pattern once, or only
+  for the keys of the left rows when there are few of them. **Update the module** to get
+  this: with one that lacks the topology, the SAIL logs a warning and evaluates these queries with
+  RDF4J as before. Some shapes still fall back, among them those where RDF4J departs from the SPARQL
+  spec, so that answers stay RDF4J's; the README lists them. An `EXISTS` with a single outer row
+  costs up to about 0.7 ms more than before.
 - **Breaking: the indexer keeps 13 PStates instead of 18; redeploy from empty storage.** Every
   microbatch pays a fixed cost per PState per task (mostly a disk sync) and RocksDB reserves disk per
   PState, so fewer PStates make every write path cheaper: one write took 27% less time to become

@@ -13,8 +13,11 @@
             [com.rpl.rama :as rama]
             [com.rpl.rama.test :as rtest]
             [rama-sail.core :refer [RdfStorageModule]]
-            [rama-sail.sail.adapter :as rsail])
-  (:import (java.io StringReader)
+            [rama-sail.metrics :as metrics]
+            [rama-sail.sail.adapter :as rsail]
+            [rama-sail.sail.optimization :as opt])
+  (:import (io.prometheus.client Counter$Child)
+           (java.io StringReader)
            (org.eclipse.rdf4j.model Resource)
            (org.eclipse.rdf4j.model.impl SimpleValueFactory)
            (org.eclipse.rdf4j.query QueryEvaluationException)
@@ -403,7 +406,7 @@ _:b2 <http://ex/w7c> \"X\" .
           (parity! (Q "SELECT ?o { :d1 :dp/:dp ?o }")))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Initial bindings (setBinding)
+;;; EXISTS, NOT EXISTS, MINUS
 ;;; ---------------------------------------------------------------------------
 
 (def ^:private exists-statements
@@ -413,6 +416,98 @@ _:b2 <http://ex/w7c> \"X\" .
    ["x2" "alt" "y2" nil] ["x3" "alt" "y1" nil] ["x3" "alt" "y3" nil] ["x4" "alt" "y2" "eg1"]
    ["x2" "nxt" "x1" nil] ["x3" "nxt" "x2" nil] ["x1" "nxt" "x3" "eg1"]
    ["x1" RDF-TYPE "ET" nil] ["x3" RDF-TYPE "ET" "eg1"] ["blocker" "blocks" "x2" nil]])
+
+(def ^:private compiled-exists-queries
+  ["?s :ev ?v FILTER NOT EXISTS { ?s :closed ?c }"
+   "?s :ev ?v FILTER EXISTS { ?s :closed ?c }"
+   "?s :ev ?v MINUS { ?s :closed ?c }"
+   "?s :ev ?v MINUS { ?x :closed ?c }"
+   "?s :ev ?v MINUS { ?s :closed ?c } ?s :nxt ?n"
+   "{ ?s :ev ?v FILTER NOT EXISTS { ?s :closed ?c } } ?s :nxt ?n"
+   "?s :ev ?v FILTER NOT EXISTS { ?x :closed ?c }"
+   "?s :ev ?v FILTER NOT EXISTS { ?x :unused ?c }"
+   "?s :ev ?v FILTER NOT EXISTS { ?s :alt ?w FILTER(?w != ?v) }"
+   "?s :ev ?v MINUS { ?s :alt ?w FILTER(?w != ?v) }"
+   "?s :ev ?v FILTER NOT EXISTS { ?s :alt ?v }"
+   "?s :ev ?v FILTER NOT EXISTS { ?s :closed :yes }"
+   "?s :ev ?v FILTER NOT EXISTS { ?s a :ET }"
+   "?s :ev ?v FILTER NOT EXISTS { :blocker :blocks ?s }"
+   "?s :ev ?v FILTER NOT EXISTS { ?p :nxt ?s }"
+   "?s :ev ?v FILTER NOT EXISTS { ?s :nxt ?n . ?n :closed :yes }"
+   "?s :ev ?v FILTER NOT EXISTS { ?p :nxt ?s FILTER NOT EXISTS { ?p :closed ?z } }"
+   "?s :ev ?v FILTER(?s != :x2 && EXISTS { { ?s :closed ?c } UNION { ?s :alt ?c } })"
+   "?s :ev ?v FILTER NOT EXISTS { ?s :closed ?c } FILTER NOT EXISTS { ?s :alt ?w } FILTER(isIRI(?v))"
+   "?s :ev ?v OPTIONAL { ?s :alt ?w } FILTER NOT EXISTS { ?x :alt ?w FILTER(?x != ?s) }"
+   "?s :ev ?v OPTIONAL { ?s :alt ?w } MINUS { ?s :alt ?w }"
+   "?s :ev ?v FILTER NOT EXISTS { VALUES (?s ?v) { (:x1 UNDEF) (UNDEF :y3) } }"
+   "GRAPH ?g { ?s :ev ?v FILTER NOT EXISTS { ?s :alt ?w } }"
+   "GRAPH ?g { ?s :ev ?v } MINUS { GRAPH ?g { ?s :closed ?c } }"
+   "?s :ev ?v FILTER NOT EXISTS { GRAPH :eg1 { ?s :closed ?c } }"
+   "{ ?s :ev ?v MINUS { ?s :closed ?c } } UNION { ?s :alt ?v FILTER EXISTS { ?s :nxt ?n } }"
+   "FILTER NOT EXISTS { ?s :unused ?o }"
+   "?s :ev ?v FILTER NOT EXISTS {}"
+   ;; no chain of lookups on the right
+   "?s :ev ?v FILTER NOT EXISTS { ?x ?p ?s }"
+   "?s :ev ?v FILTER NOT EXISTS { ?s ?p ?x FILTER(?x != ?v) }"
+   "?s :ev ?v FILTER NOT EXISTS { { ?s :closed ?c } UNION { ?x :blocks ?s } }"
+   "?s :ev ?v FILTER NOT EXISTS { GRAPH ?g { ?s :closed ?c } }"
+   "?s :ev ?v FILTER EXISTS { { ?s :alt ?v } UNION { ?v :nxt ?s } }"
+   "?s :ev ?v FILTER NOT EXISTS { VALUES ?s { :x1 :x2 } { ?s :alt ?x } UNION { ?s :closed ?x } }"
+   ;; ?s = <iri> on the left is a point lookup
+   "?s :ev ?v FILTER(?s = :x1) FILTER NOT EXISTS { ?s :closed ?c }"
+   "?s :ev ?v . ?s :alt ?w FILTER(sameTerm(:x3, ?s) && ?w != ?v) FILTER EXISTS { ?s ?p ?w }"
+   "?s :ev ?v FILTER(?v = :y1) FILTER(?s = :x2) MINUS { ?s :alt ?v }"])
+
+(def ^:private fallback-exists-queries
+  ["?s :ev ?v FILTER(?s = :x2 || EXISTS { ?s :closed ?c })"
+   "?s :ev ?v BIND(EXISTS { ?s :closed ?c } AS ?e)"
+   "?s :ev ?v OPTIONAL { ?s :alt ?w FILTER NOT EXISTS { ?s :closed ?c } }"
+   "?s :ev ?v FILTER NOT EXISTS { ?p :nxt ?s FILTER NOT EXISTS { ?p :alt ?v } }"
+   "?s :ev ?v FILTER NOT EXISTS { ?s :nxt+ :x1 }"
+   ;; the filter is parsed below the pattern that binds ?n
+   "?s :ev ?v FILTER NOT EXISTS { ?x :blocks ?n } OPTIONAL { ?s :closed ?c } ?s :nxt ?n"
+   "FILTER NOT EXISTS { ?x :blocks ?n } OPTIONAL { ?x1 :unused ?c } ?s :nxt ?n"
+   "?s :ev ?v FILTER(?n != :x1) MINUS { ?s a :ET } ?s :nxt ?n"
+   "?s :ev ?v OPTIONAL { ?s :alt ?w } MINUS { ?x :alt ?w }"
+   ;; RDF4J departs from the SPARQL spec on these; we keep its answers
+   "?s :ev ?v MINUS { ?s :alt ?w } ?s2 :alt ?w"
+   "?s :nxt ?n OPTIONAL { ?x :ev ?v MINUS { ?y :closed ?c } }"
+   "?s :ev ?v FILTER NOT EXISTS { ?x :closed :yes FILTER(?s = :x1) }"
+   "?s :ev ?v FILTER NOT EXISTS { ?x :closed :yes FILTER(sameTerm(?s, :x1)) }"
+   "?s :ev ?v FILTER NOT EXISTS { VALUES ?s { :x1 } }"
+   "VALUES ?s { :x1 UNDEF } ?s :ev ?v FILTER NOT EXISTS { ?s :closed ?c }"
+   "{ ?s :ev ?v FILTER NOT EXISTS { ?s :nxt ?n } } ?x :nxt ?n"
+   ;; an UNDEF row shares no variable with the left, so it removes nothing
+   "?s :ev ?v MINUS { VALUES (?s ?k) { (:x1 1) (UNDEF 2) } }"])
+
+(defn- fallbacks []
+  (.get ^Counter$Child (.labels metrics/query-total (into-array String ["fallback"]))))
+
+(deftest test-exists-and-minus-parity
+  (with-statements
+    exists-statements
+    (fn []
+      (doseq [[queries fallback?] [[compiled-exists-queries false] [fallback-exists-queries true]]
+              q queries
+              :let [q (str P "SELECT * { " q " }")
+                    before (fallbacks)
+                    expected (frequencies (parity! q))]]
+        (is (= fallback? (< before (fallbacks))) (str (if fallback? "evaluated by RDF4J: " "runs as a Rama plan: ") q))
+        (is (= expected (frequencies (fallback-rows *rama* q))) (str "RDF4J over RamaSail agrees: " q))
+        ;; this store is so small that its plans would never read one key at a time
+        (with-redefs [opt/scanned-rows-per-key 1/1000
+                      opt/keyed-lookup (constantly nil)]
+          (is (= expected (frequencies (rows *rama* q))) (str "one key at a time: " q)))))))
+
+(deftest test-leading-minus-is-left-to-rdf4j
+  ;; RDF4J's answer depends on its join order, so MemoryStore's may differ
+  (with-statements
+    exists-statements
+    (fn []
+      (let [q (str P "SELECT * { MINUS { ?s :closed ?c } ?s :ev ?v }")
+            before (fallbacks)]
+        (is (= (frequencies (fallback-rows *rama* q)) (frequencies (rows *rama* q))))
+        (is (< before (fallbacks)))))))
 
 (deftest test-initial-bindings-parity
   ;; The Rama path substitutes a pre-bound variable into the patterns; the rows
@@ -441,18 +536,48 @@ _:b2 <http://ex/w7c> \"X\" .
                    "SELECT * { VALUES (?s ?k) { (:x1 1) (UNDEF 2) (:x3 3) } ?s :ev ?v }"
                    "SELECT ?s ?v { ?x :ev ?v }"
                    "SELECT * { VALUES (?s ?k) { (:x1 1) (UNDEF 2) } }"
-                   "SELECT * { ?x :ev ?v OPTIONAL { ?s :alt ?v } }"]]
+                   "SELECT * { ?x :ev ?v OPTIONAL { ?s :alt ?v } }"
+                   "SELECT * { ?s :ev ?v FILTER NOT EXISTS { ?s :closed :maybe } }"
+                   "SELECT * { ?s :ev ?v FILTER NOT EXISTS { ?s :closed :yes } }"
+                   "SELECT * { ?s :ev ?v FILTER EXISTS { ?s :alt ?w FILTER(?w != ?v) } }"
+                   "SELECT * { ?s :ev ?v MINUS { ?s :closed ?c } }"
+                   "SELECT * { ?s :ev ?v MINUS { ?x :closed ?c } }"
+                   ;; an aggregate over a MINUS that leaves no rows
+                   "SELECT (COUNT(?s) AS ?n) { ?s :ev ?v MINUS { ?s :closed ?c } }"
+                   "SELECT * { ?s :ev ?v FILTER NOT EXISTS { VALUES ?s { :x1 :x2 } } }"
+                   "SELECT * { ?s :ev ?v FILTER EXISTS { VALUES ?s { :x1 :x3 } } }"
+                   "SELECT * { ?s :ev ?v MINUS { VALUES ?s { :x1 } } }"
+                   "SELECT * { ?s :ev ?v MINUS { VALUES (?s ?v) { (UNDEF :y1) (:x1 :y3) } } }"
+                   "SELECT ?b { ?s :ev ?v BIND(STR(?s) AS ?b) FILTER NOT EXISTS { ?s :nope ?c } } ORDER BY (?v = ?s)"]]
           (is (= (bound-rows *mem* q) (bound-rows *rama* q)) q))))))
 
-;;; ---------------------------------------------------------------------------
-;;; The :fallback option
-;;; ---------------------------------------------------------------------------
+(deftest test-module-without-semi-joins
+  ;; a module deployed before EXISTS and MINUS plans: no such query topology
+  (let [foreign-query rama/foreign-query
+        sail (with-redefs [rama/foreign-query (fn [cluster module topology]
+                                                (when (= "semi-join" topology)
+                                                  (throw (ex-info "Topology does not exist" {})))
+                                                (foreign-query cluster module topology))]
+               (rsail/create-rama-sail *ipc* module-name))
+        repo (doto (SailRepository. sail) (.init))]
+    (try
+      (doseq [q ["?s :name ?n FILTER NOT EXISTS { ?s :city ?c }"
+                 "{ ?s :name ?n MINUS { ?s :city ?c } } UNION { ?s :city ?n }"]
+              :let [q (str P "SELECT * { " q " }")
+                    before (fallbacks)]]
+        (is (= (frequencies (rows *mem* q)) (frequencies (rows repo q))) q)
+        (is (= 1.0 (- (fallbacks) before)) "evaluated by RDF4J"))
+      (let [before (fallbacks)]
+        (rows repo (str P "SELECT * { ?s :name ?n }"))
+        (is (= before (fallbacks)) "other queries run as Rama plans"))
+      (finally (.shutDown repo)))))
 
 (deftest test-fallback-error-option
   (let [strict (doto (SailRepository. (rsail/create-rama-sail *ipc* module-name {:fallback :error})) (.init))
         from-graph (str P "SELECT * FROM :g { ?s :inGraph ?o }")]
     (try
       (is (= 4 (count (rows strict (str P "SELECT * { ?s :name ?n }")))))
+      (is (= 1 (count (rows strict (str P "SELECT * { ?s :name ?n FILTER NOT EXISTS { ?s :city ?c } }")))))
       (doseq [q [(str P "SELECT * { ?s :name ?n BIND(UCASE(?n) AS ?u) }") from-graph]]
         (is (seq (rows *rama* q)) "answered by RDF4J by default")
         (is (thrown-with-msg? QueryEvaluationException #":fallback :error" (rows strict q)) q))

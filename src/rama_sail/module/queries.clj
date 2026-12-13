@@ -276,10 +276,24 @@
                     (aggs/+last *base-results :> *base-agg)
                     (qh/apply-multi-left-join *base-agg *all-indices :> *results)))
 
+;; --- Semi-Join / Anti-Join (EXISTS, NOT EXISTS, MINUS) ---
+
+(defn semi-join-query-topology
+  "Left rows with a match on the right, or without one when :anti? is set. The
+   left side runs first: how many keys it yields decides how the right is read."
+  [topologies]
+  (<<query-topology topologies "semi-join" [*plan :> *results]
+                    (identity *plan :> {*left-plan :left *join-vars :join-vars *anti? :anti?})
+                    (get *plan :condition nil :> *condition)
+                    (invoke-query "execute-plan" *left-plan :> *left-results)
+                    (qh/semi-join-right-plan *plan *left-results :> *right-plan)
+                    (invoke-query "execute-plan" *right-plan :> *right-results)
+                    (qh/semi-join-rows *left-results *right-results *join-vars *condition *anti? :> *results)
+                    (|origin)))
+
 (defn union-query-topology [topologies]
   (<<query-topology topologies "union"
-                    [*left-plan *right-plan :> *results]
-                    (vector *left-plan *right-plan :> *plans)
+                    [*plans :> *results]
                     (ops/explode *plans :> *plan)
                     (|shuffle)
                     (invoke-query "execute-plan" *plan :> *res)
@@ -839,6 +853,7 @@
   (join-query-topology topologies)
   (left-join-query-topology topologies)
   (multi-left-join-query-topology topologies)
+  (semi-join-query-topology topologies)
   (colocated-subject-join-query-topology topologies)
   (union-query-topology topologies)
   (project-query-topology topologies)
@@ -900,9 +915,12 @@
                               (identity *plan :> {*base-plan :base *optionals :optionals})
                               (invoke-query "multi-left-join" *base-plan *optionals :> *results)
 
+                              (case> :semi-join)
+                              (invoke-query "semi-join" *plan :> *results)
+
                               (case> :union)
-                              (identity *plan :> {*left-plan :left *right-plan :right})
-                              (invoke-query "union" *left-plan *right-plan :> *results)
+                              (qh/union-plans *plan :> *plans)
+                              (invoke-query "union" *plans :> *results)
 
                               (case> :project)
                               (identity *plan :> {*sub-plan :sub-plan *proj-vars :vars})

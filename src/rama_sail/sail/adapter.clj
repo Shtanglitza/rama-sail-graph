@@ -437,13 +437,14 @@
 (defn- create-connection [parent-sail ipc triple-depot query-qt list-contexts-qt count-statements-qt
                           ns-depot get-ns-qt list-ns-qt
                           get-all-stats-qt get-global-stats-qt
-                          timeout-ms sync-config write-config fallback]
+                          timeout-ms sync-config write-config fallback semi-joins?]
   ;; Transaction buffers - operations are buffered until commit
   ;; sync-config: nil, or {:mode :record-count|:applied :module-name "..." :timeout-ms n
   ;;               :pending-clears-qt query-or-nil}
   ;; write-config: {:pending-commits-qt query-or-nil :chunk-size n}; the query exists
   ;; only on a module that accepts :commit records (see commit-depot-records)
   ;; fallback: :rdf4j or :error (see create-rama-sail)
+  ;; semi-joins?: the module can run :semi-join plans (EXISTS, MINUS)
   ;; Statistics are fetched lazily on first query and cached for connection lifetime
   (let [pending-ops (atom [])  ;; Vector of [:add quad] or [:del quad] or [:clear-context quad]
         last-visible (atom nil) ;; see commit-visible?
@@ -621,6 +622,9 @@
                                                 plan-with-bindings (if (.isEmpty bindings)
                                                                      plan
                                                                      (apply-initial-bindings plan bindings))]
+                                            (when (and (not semi-joins?) (pos? (opt/count-ops plan :semi-join)))
+                                              (throw (UnsupportedOperationException.
+                                                      "the module predates EXISTS and MINUS plans; update the module")))
                                             ;; Apply optimizations: filter pushdown and join reordering
                                             (optimize-plan plan-with-bindings)))))
                         plan (try
@@ -1138,7 +1142,13 @@
                                                 (catch Exception _ nil))})
          write-config {:pending-commits-qt (try (rama/foreign-query ipc module-name "pending-commit-count")
                                                 (catch Exception _ nil))
-                       :chunk-size commit-chunk-size}]
+                       :chunk-size commit-chunk-size}
+         ;; an older module would answer a :semi-join plan with no rows
+         semi-joins? (try (some? (rama/foreign-query ipc module-name "semi-join"))
+                          (catch Exception _ false))]
+     (when-not semi-joins?
+       (log/warn "Module" module-name "cannot run EXISTS and MINUS; evaluating them with RDF4J,"
+                 "one round trip per row. Update the module."))
      (when-not (:pending-commits-qt write-config)
        (log/warn "Module" module-name "does not accept :commit records; committing one depot"
                  "record per op (not atomic, one round trip per op). Update the module."))
@@ -1148,7 +1158,7 @@
          (create-connection this ipc depot qt list-contexts-qt count-statements-qt
                             ns-depot get-ns-qt list-ns-qt
                             get-all-stats-qt get-global-stats-qt
-                            query-timeout-ms sync-config write-config fallback))
+                            query-timeout-ms sync-config write-config fallback semi-joins?))
        (isWritable [] true)
        ;; begin() with a stronger level (SNAPSHOT_READ, SNAPSHOT, SERIALIZABLE)
        ;; now fails instead of silently running with weaker guarantees.

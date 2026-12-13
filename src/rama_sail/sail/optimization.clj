@@ -1,5 +1,6 @@
 (ns ^:no-doc rama-sail.sail.optimization
   (:require [clojure.set :as set]
+            [clojure.string :as str]
             [clojure.tools.logging :as log]))
 
 ;; Dynamic vars for statistics-based cardinality estimation
@@ -133,6 +134,9 @@
       :union (let [l (plan-var-scope (:left plan))
                    r (plan-var-scope (:right plan))]
                (assoc (both l r) :always (set/intersection (:always l) (:always r))))
+      ;; EXISTS / MINUS keep or drop left rows; the right side binds nothing
+      :semi-join (plan-var-scope (:left plan))
+      :semi-join-keys (vars-scope (:vars plan))
       (:filter :distinct :slice :order :ask) (sub)
       ;; Projection bounds the scope: a projected var the sub-plan never binds
       ;; is unbound, a hidden var is out of scope.
@@ -291,6 +295,64 @@
           (decompose-and-filters (:right expr)))
     [expr]))
 
+(defn- pinned-var
+  "[variable iri] when `expr` is ?v = <iri> or sameTerm(?v, <iri>), else nil. An IRI
+   equals only itself, so the filter keeps exactly the rows with ?v bound to it."
+  [{:keys [type op left right]}]
+  (when (or (= :same-term type) (and (= :cmp type) (= :eq op)))
+    (let [iri (fn [e] (when (and (= :const (:type e)) (string? (:val e))
+                                 (str/starts-with? (:val e) "<") (not (str/starts-with? (:val e) "<<")))
+                        (:val e)))]
+      (cond
+        (and (= :var (:type left)) (iri right)) [(:name left) (iri right)]
+        (and (= :var (:type right)) (iri left)) [(:name right) (iri left)]))))
+
+(defn- pin-constants
+  "Turn a filter ?v = <iri> on a pattern into the pattern with the IRI in place
+   of ?v, a point lookup where the filter needs every match. RDF4J's evaluation
+   does this too. Only for the left side of a semi-join: without it the few rows
+   such a filter keeps would cost more than evaluating EXISTS row by row did."
+  [plan]
+  (case (:op plan)
+    :filter
+    (let [sub (pin-constants (:sub-plan plan))
+          [v iri] (pinned-var (:expr plan))
+          [inner filters] (loop [p sub fs []]
+                            (if (= :filter (:op p)) (recur (:sub-plan p) (conj fs (dissoc p :sub-plan))) [p fs]))
+          {:keys [s p o c] :as pattern} (when (= :bgp (:op inner)) (:pattern inner))]
+      (if (and v (not= v c) (some #{v} [s p o]))
+        (reduce (fn [p f] (assoc f :sub-plan p))
+                {:op :bind
+                 :sub-plan (assoc inner :pattern (update-vals pattern #(if (= v %) iri %)))
+                 :bindings [{:var v :expr {:type :const :val iri}}]}
+                (rseq filters))
+        (assoc plan :sub-plan sub)))
+
+    :join
+    (-> plan (update :left pin-constants) (update :right pin-constants))
+
+    (:left-join :semi-join)
+    (update plan :left pin-constants)
+
+    (:bind :project)
+    (update plan :sub-plan pin-constants)
+
+    plan))
+
+(defn- push-filters-into-semi-join
+  "Filters over a semi-join see only left rows, unchanged, so they can run first."
+  [plan filters]
+  (-> plan
+      (update :left (fn [left]
+                      (pin-constants
+                       (push-filters-down
+                        (if (seq filters)
+                          {:op :filter
+                           :sub-plan left
+                           :expr (reduce (fn [l r] {:type :logic :op :and :left l :right r}) filters)}
+                          left)))))
+      (update :right push-filters-down)))
+
 (defn push-filters-down
   "Push filter expressions down into joins and sub-plans where possible.
    Decomposes AND expressions into independent conjuncts that can be
@@ -312,13 +374,17 @@
         (let [inner-conjuncts (decompose-and-filters (:expr sub-plan))
               all-conjuncts (into conjuncts inner-conjuncts)
               inner-sub (:sub-plan sub-plan)]
-          (if (= :join (:op inner-sub))
-            (optimize-join-with-filters inner-sub all-conjuncts)
+          (case (:op inner-sub)
+            :join (optimize-join-with-filters inner-sub all-conjuncts)
+            :semi-join (push-filters-into-semi-join inner-sub all-conjuncts)
             ;; Otherwise just optimize the inner plan
             (let [optimized-inner (push-filters-down inner-sub)]
               (reduce (fn [p e] {:op :filter :sub-plan p :expr e})
                       optimized-inner
                       all-conjuncts))))
+
+        :semi-join
+        (push-filters-into-semi-join sub-plan conjuncts)
 
         ;; Default: optimize sub-plan
         {:op :filter
@@ -347,6 +413,9 @@
      :right (push-filters-down (:right plan))
      :join-vars (:join-vars plan)
      :condition (:condition plan)}
+
+    :semi-join
+    (push-filters-into-semi-join plan [])
 
     :union
     {:op :union
@@ -579,6 +648,11 @@
      :join-vars (:join-vars plan)
      :condition (:condition plan)}
 
+    :semi-join
+    (-> plan
+        (update :left transform-self-join)
+        (update :right transform-self-join))
+
     :union
     {:op :union
      :left (transform-self-join (:left plan))
@@ -675,6 +749,11 @@
      :right (use-type-view (:right plan))
      :join-vars (:join-vars plan)
      :condition (:condition plan)}
+
+    :semi-join
+    (-> plan
+        (update :left use-type-view)
+        (update :right use-type-view))
 
     :union
     {:op :union
@@ -915,6 +994,11 @@
            :join-vars (:join-vars plan)
            :condition (:condition plan)}))
 
+    :semi-join
+    (-> plan
+        (update :left apply-batch-enrich)
+        (update :right apply-batch-enrich))
+
     :union
     {:op :union
      :left (apply-batch-enrich (:left plan))
@@ -971,6 +1055,127 @@
 
     ;; Leaf nodes (bgp, self-join, type-lookup, batch-enrich) - return unchanged
     plan))
+
+;;; --- Keyed Lookups for Semi-Joins ---
+;;; The right side of a :semi-join (EXISTS, NOT EXISTS, MINUS) reads every match of
+;;; its pattern. For a few left rows, looking up just their keys is far cheaper, and
+;;; the executor knows the left rows before it runs the right side, so it picks (see
+;;; semi-join-right-plan in query/helpers). Two ways to look up keys:
+;;;   :lookup - joins of property patterns: batched lookups, all keys in one go
+;;;   :keyed  - any other pattern (UNION, a variable predicate, GRAPH ?g, ...): one
+;;;             plan per key, from the compiler (keyed-right)
+
+(defn- lookup-leaves
+  "The patterns of a tree of inner joins as {:lookup plan :rows n}: the pattern as a
+   property lookup for batch-enrich-node, and the estimated rows a scan of it
+   reads. A constant object becomes a fresh variable and a filter. nil when the
+   tree holds anything else."
+  [plan]
+  (if (= :join (:op plan))
+    (when-let [left (lookup-leaves (:left plan))]
+      (when-let [right (lookup-leaves (:right plan))]
+        (into left right)))
+    (let [[bgp wrappers] (strip-wrappers plan)
+          {:keys [s p o]} (:pattern bgp)]
+      (when (= :bgp (:op bgp))
+        [{:rows (if (and (seq *predicate-stats*) (not (is-variable? p)) (not (contains? *predicate-stats* p)))
+                  0 ;; no triples with this predicate: nothing beats the empty scan
+                  (estimate-plan-cardinality bgp))
+          :lookup (if (or (is-variable? o) (not (is-variable? s)))
+                    plan
+                    (let [fresh (str s "__lookup-o")]
+                      (rewrap {:op :filter
+                               :sub-plan (assoc-in bgp [:pattern :o] fresh)
+                               :expr {:type :same-term
+                                      :left {:type :var :name fresh}
+                                      :right {:type :const :val o}}}
+                              wrappers)))}]))))
+
+(def ^:private scanned-rows-per-lookup
+  "Rows a scan reads in about the time a batched lookup of one key takes."
+  3)
+
+(defn- keyed-lookup
+  "`right` as a chain of property lookups starting from values of `key-var`:
+   {:key-var v :plan p :max-keys n}, p's leaf being a :semi-join-keys and n the keys
+   up to which that beats a scan of the first pattern. nil when some pattern
+   cannot be reached that way."
+  [right key-var]
+  (let [[joined wrappers] (strip-wrappers right)]
+    (loop [plan {:op :semi-join-keys :vars [key-var]}
+           todo (lookup-leaves joined)
+           max-keys nil]
+      (if (empty? todo)
+        (when max-keys
+          {:key-var key-var :plan (rewrap plan wrappers) :max-keys (quot max-keys scanned-rows-per-lookup)})
+        (when-let [[leaf enriched] (first (keep (fn [leaf]
+                                                  (when-let [node (batch-enrich-node plan (:lookup leaf))]
+                                                    [leaf node]))
+                                                todo))]
+          (recur enriched
+                 (remove #(identical? leaf %) todo)
+                 (or max-keys (:rows leaf))))))))
+
+(defn- by-object-lookups
+  "Number of lookups keyed by object in a chain of lookups."
+  [plan]
+  (if plan
+    (+ (if (:by-object? plan) 1 0) (by-object-lookups (:sub-plan plan)))
+    0))
+
+(declare optimize-plan)
+
+(def ^:private scanned-rows-per-key
+  "Rows a scan reads in about the time one plan per key takes."
+  70)
+
+(def ^:private most-keyed-plans
+  "Most plans one semi-join runs, however large the store: 10,000 take a task
+   about 0.1 s to build and several MB to send."
+  5000)
+
+(defn- scanned-rows
+  "Estimated rows `plan` reads. A join reads its smaller side and looks up the
+   other by key, so it counts the smaller one twice."
+  [plan]
+  (case (:op plan)
+    :bgp (let [rows (estimate-plan-cardinality plan)
+               total (:total-triples *global-stats*)]
+           (cond-> rows total (min total)))
+    :join (* 2 (min (scanned-rows (:left plan)) (scanned-rows (:right plan))))
+    (transduce (map scanned-rows) + 0
+               (concat (keep plan [:sub-plan :left :right :base :step-plan])
+                       (map :plan (:optionals plan))))))
+
+(defn- choose-key-access
+  "The :semi-join `plan` with a :lookup if its right side allows one, else with its
+   :keyed plan optimized, if a scan reads enough rows for that to pay off."
+  [plan]
+  (let [lookup (first (sort-by #(by-object-lookups (:plan %))
+                               (keep #(keyed-lookup (:right plan) %) (:join-vars plan))))
+        max-keys (min most-keyed-plans (quot (scanned-rows (:right plan)) scanned-rows-per-key))]
+    (cond
+      lookup (-> plan (assoc :lookup lookup) (dissoc :keyed))
+      (and (:keyed plan) (pos? max-keys)) (update plan :keyed #(-> (assoc % :max-keys max-keys)
+                                                                   (update :plan optimize-plan)))
+      :else (dissoc plan :keyed))))
+
+(defn add-semi-join-lookups
+  "Plan how every :semi-join reads its right side for few left rows: :lookup (see
+   `keyed-lookup`), keyed by the join variable that needs the fewest lookups by
+   object, or :keyed."
+  [plan]
+  (letfn [(children [plan]
+            (cond-> plan
+              (:sub-plan plan) (update :sub-plan add-semi-join-lookups)
+              (:left plan) (update :left add-semi-join-lookups)
+              (:right plan) (update :right add-semi-join-lookups)
+              (:base plan) (update :base add-semi-join-lookups)
+              (:optionals plan) (update :optionals (partial mapv #(update % :plan add-semi-join-lookups)))))]
+    (let [plan (children plan)]
+      (if (= :semi-join (:op plan))
+        (choose-key-access plan)
+        plan))))
 
 (defn count-ops
   "Count occurrences of specific operators in a plan tree."
@@ -1197,6 +1402,11 @@
      :join-vars (:join-vars plan)
      :condition (:condition plan)}
 
+    :semi-join
+    (-> plan
+        (update :left optimize-join-chains)
+        (update :right optimize-join-chains))
+
     :union
     {:op :union
      :left (optimize-join-chains (:left plan))
@@ -1296,6 +1506,11 @@
      :right (flatten-left-join-chains (:right plan))
      :join-vars (:join-vars plan)}
 
+    :semi-join
+    (-> plan
+        (update :left flatten-left-join-chains)
+        (update :right flatten-left-join-chains))
+
     :union
     {:op :union
      :left (flatten-left-join-chains (:left plan))
@@ -1377,7 +1592,8 @@
 
 ;; LIMIT over a chain of property lookups. Inner lookups can drop rows, so
 ;; truncating the driver cannot be exact. Instead the :slice carries cheaper
-;; :attempts: the query with a truncated driver. Every attempt returns a sub-bag
+;; :attempts: the query with a truncated driver. So does a LIMIT over a semi-join
+;; (EXISTS, MINUS), which drops rows too. Every attempt returns a sub-bag
 ;; of the full result, so one that yields enough rows is a valid answer. The
 ;; executor falls through to the next attempt otherwise, and finally to the
 ;; unchanged :sub-plan, so results never depend on the guess.
@@ -1433,6 +1649,9 @@
     (:project :bind :filter)
     (update plan :sub-plan chain-inner-joins)
 
+    :semi-join
+    (update plan :left chain-inner-joins)
+
     (:join :batch-enrich)
     (or (when-let [sources (inner-sources plan)]
           (some #(lookup-chain % sources) (sort-by estimate-plan-cardinality sources)))
@@ -1443,12 +1662,18 @@
     plan))
 
 (defn- chain-driver
-  "The source operator feeding a chain of row-wise operators, or nil."
-  [plan]
-  (case (:op plan)
-    (:project :bind :filter :batch-enrich) (chain-driver (:sub-plan plan))
-    (:bgp :self-join) plan
-    nil))
+  "The source operator feeding a chain of row-wise operators, or nil. A
+   semi-join decides each left row on its own, so its left side is the chain. A
+   type lookup only drives a chain with a semi-join: it is read whole either way,
+   so truncating it saves nothing but the semi-join's work."
+  ([plan] (chain-driver plan false))
+  ([plan semi-join?]
+   (case (:op plan)
+     (:project :bind :filter :batch-enrich) (chain-driver (:sub-plan plan) semi-join?)
+     :semi-join (chain-driver (:left plan) true)
+     (:bgp :self-join) plan
+     :type-lookup (when semi-join? plan)
+     nil)))
 
 (defn- limit-chain-driver
   "`plan`, whose `chain-driver` exists, with that driver truncated to n rows.
@@ -1457,6 +1682,8 @@
   [plan n]
   (cond
     (:sub-plan plan) (update plan :sub-plan limit-chain-driver n)
+    (= :semi-join (:op plan)) (update plan :left limit-chain-driver n)
+    (= :type-lookup (:op plan)) {:op :slice :sub-plan plan :offset 0 :limit n}
     (= :self-join (:op plan)) (assoc plan :result-limit n :scan-limit n)
     :else (assoc plan :result-limit n)))
 
@@ -1466,7 +1693,8 @@
    than the driver holds."
   [sub-plan needed]
   (let [chain (chain-inner-joins sub-plan)]
-    (when-let [driver (when (pos? (count-ops chain :batch-enrich)) (chain-driver chain))]
+    (when-let [driver (when (or (pos? (count-ops chain :batch-enrich)) (pos? (count-ops chain :semi-join)))
+                        (chain-driver chain))]
       (let [driver-rows (estimate-plan-cardinality driver)]
         (into []
               (comp (map #(* % needed))
@@ -1494,7 +1722,7 @@
      a distributed top-N combiner is future work (see
      docs/rama-performance-opportunities.md, Priority 2)
 
-   A :slice over a chain of property lookups also gets `limit-attempts`."
+   A :slice over a chain of property lookups or semi-joins also gets `limit-attempts`."
   [plan]
   (letfn [(push-limit [plan limit]
             ;; Push limit to a semantics-preserving target operator
@@ -1543,7 +1771,7 @@
                   (update :left push-limit-down)
                   (update :right push-limit-down))
 
-              :union
+              (:union :semi-join)
               (-> plan
                   (update :left push-limit-down)
                   (update :right push-limit-down))
@@ -1584,16 +1812,18 @@
 (defn optimize-plan
   "Apply all plan optimizations:
    1. Push filters down into joins
-   2. Optimize multi-way join chains using DP (Selinger-style)
-   3. Detect and transform self-join patterns
-   4. Use materialized type views for rdf:type patterns (adaptive)
-   5. Transform property-lookup joins to batch-enrich
-   6. Push LIMIT into BGPs and self-joins, and add cheaper attempts for LIMIT
+   2. Plan keyed lookups for the right side of semi-joins (EXISTS, MINUS)
+   3. Optimize multi-way join chains using DP (Selinger-style)
+   4. Detect and transform self-join patterns
+   5. Use materialized type views for rdf:type patterns (adaptive)
+   6. Transform property-lookup joins to batch-enrich
+   7. Push LIMIT into BGPs and self-joins, and add cheaper attempts for LIMIT
       over lookup chains"
   [plan]
   (let [optimized (with-scope-cache
                     (-> plan
                         push-filters-down
+                        add-semi-join-lookups
                         flatten-left-join-chains
                         optimize-join-chains
                         transform-self-join
@@ -1762,6 +1992,10 @@
           selectivity (equi-join-selectivity left-card right-card num-join-vars)]
       (max left-card
            (safe-multiply-cardinalities left-card right-card selectivity)))
+
+    :semi-join
+    ;; EXISTS / MINUS drop rows; nothing says how many
+    (max 1 (quot (estimate-plan-cardinality (:left plan)) 2))
 
     :union
     (+ (estimate-plan-cardinality (:left plan))
